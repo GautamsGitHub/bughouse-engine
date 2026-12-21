@@ -27,6 +27,8 @@ pub struct Weights {
     pub shelter: i32,       // own pawns in front of the king
     pub king_danger: i32,   // vulnerable squares around the king (attacked and undefended)
     pub drop_threat: i32,   // undefended empty king-zone squares when the enemy holds drops
+    /// Piece values in centipawns: pawn, knight, bishop, rook, queen. Not a percent.
+    pub values: [i32; 5],
 }
 
 impl Weights {
@@ -42,6 +44,7 @@ impl Weights {
         shelter: 100,
         king_danger: 100,
         drop_threat: 100,
+        values: VALUES,
     };
 
     /// Every positional term off, pocket discounts off: material with pocket pieces counted in full.
@@ -57,6 +60,7 @@ impl Weights {
         shelter: 0,
         king_danger: 0,
         drop_threat: 0,
+        values: VALUES,
     };
 }
 
@@ -64,15 +68,18 @@ fn scale(value: i32, percent: i32) -> i32 {
     value * percent / 100
 }
 
-fn value(role: Role) -> i32 {
+/// Standard piece values: pawn, knight, bishop, rook, queen.
+pub const VALUES: [i32; 5] = [100, 320, 330, 500, 900];
+
+fn value_in(values: &[i32; 5], role: Role) -> i32 {
     match role {
-        Role::Pawn => 100,
-        Role::Knight => 320,
-        Role::Bishop => 330,
-        Role::Rook => 500,
-        Role::Queen => 900,
         Role::King => 0,
+        r => values[r as usize - 1],
     }
+}
+
+fn value(role: Role) -> i32 {
+    value_in(&VALUES, role)
 }
 
 /// Weight of a role in the game phase: 0 for pawns and kings.
@@ -127,9 +134,10 @@ fn side_score(board: &Crazyhouse, color: Color, wait_pct: i32, w: &Weights) -> (
         let in_pocket = pockets.map_or(0, |p| p[piece] as i32);
         let pct = if role == Role::Pawn { scale(90, w.pocket_pawn) + (100 - w.pocket_pawn) } else { 100 };
         let pct = scale(pct, 100) * scale(wait_pct, 100) / 100;
-        let pocket_value = in_pocket * value(role) * pct / 100;
-        mg += on_board * value(role) + pocket_value;
-        eg += on_board * value(role) + pocket_value;
+        let v = value_in(&w.values, role);
+        let pocket_value = in_pocket * v * pct / 100;
+        mg += on_board * v + pocket_value;
+        eg += on_board * v + pocket_value;
         phase += on_board * phase_weight(role);
     }
 

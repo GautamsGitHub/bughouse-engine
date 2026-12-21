@@ -6,6 +6,7 @@
 //! A matchup is `CAND` (against the material-only baseline) or `CAND/BASE`. An engine spec is
 //! `material`, or `default` / `off` followed by comma-separated overrides, e.g.
 //! `default,king_danger=0,drop_threat=50`. The shorthand `-term` means `default,term=0`.
+//! `values=P:N:B:R:Q` sets the candidate's piece values in centipawns.
 //!
 //! `--standpat` plays every game with a small reference search in this file (alpha-beta plus a
 //! capture quiescence that may stand pat) instead of the engine's search. The engine's quiescence
@@ -75,7 +76,13 @@ fn parse_engine(spec: &str) -> Engine {
     };
     for p in parts {
         let (term, value) = p.split_once('=').unwrap_or_else(|| panic!("bad override {p:?}"));
-        set_term(&mut w, term, value.parse().expect("override value"));
+        if term == "values" {
+            // values=P:N:B:R:Q in centipawns
+            let v: Vec<i32> = value.split(':').map(|x| x.parse().expect("piece value")).collect();
+            w.values = v.try_into().expect("five piece values");
+        } else {
+            set_term(&mut w, term, value.parse().expect("override value"));
+        }
     }
     Engine::Weighted(w)
 }
@@ -296,12 +303,15 @@ fn summarise(name: &str, pairs: &[[u8; 2]], plies: &[usize], max_plies: usize) -
     let z = (score - 0.5) / (pvar / np).sqrt().max(1e-9);
     let los = 0.5 * (1.0 + erf(z / std::f64::consts::SQRT_2));
     let capped = plies.iter().filter(|&&p| p >= max_plies).count();
+    // Share of points won by team 1 whichever engine held it: shows the fixed-order team bias.
+    let team1 = pairs.iter().map(|p| (p[0] + 2 - p[1]) as f64).sum::<f64>() / (4.0 * np);
     let avg_plies = plies.iter().sum::<usize>() as f64 / plies.len() as f64;
     Summary {
         line: format!(
-            "{name:<40} n {:>4} | W {w:>4} D {d:>3} L {l:>4} | score {score:.3} | Elo {e:+5.0} +/- {tri:>3.0} (tri) +/- {pent:>3.0} (penta) | LOS {:>5.1}% | penta {penta:?} | plies {avg_plies:.0}, {capped} capped",
+            "{name:<40} n {:>4} | W {w:>4} D {d:>3} L {l:>4} | score {score:.3} | Elo {e:+5.0} +/- {tri:>3.0} (tri) +/- {pent:>3.0} (penta) | LOS {:>5.1}% | penta {penta:?} | team1 {:.0}% | plies {avg_plies:.0}, {capped} capped",
             games.len(),
             los * 100.0,
+            team1 * 100.0,
         ),
     }
 }
