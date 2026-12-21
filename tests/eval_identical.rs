@@ -22,6 +22,10 @@ fn weight_sets() -> Vec<Weights> {
         Weights { mobility: 33, centre: 77, structure: 13, passed: 41, shelter: 7, rook_files: 3, bishop_pair: 9, ..d },
         Weights { values: [100, 300, 300, 450, 800], ..d },
     ]
+    .into_iter()
+    // Terms added after the reference copy, at their neutral values.
+    .map(|w| Weights { drop_danger: 0, phase_board: 0, ..w })
+    .collect()
 }
 
 #[test]

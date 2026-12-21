@@ -40,7 +40,8 @@ fn main() {
     let games = positions::random_positions(n, 0xB0C4);
     println!("{} positions", games.len());
 
-    let d = Weights::DEFAULT;
+    // Terms added after the reference copy stay at their neutral values.
+    let d = Weights { drop_danger: 0, phase_board: 0, ..Weights::DEFAULT };
     let sets = [
         d,
         Weights::OFF,

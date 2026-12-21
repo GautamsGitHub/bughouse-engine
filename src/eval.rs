@@ -27,6 +27,12 @@ pub struct Weights {
     pub shelter: i32,       // own pawns in front of the king
     pub king_danger: i32,   // vulnerable squares around the king (attacked and undefended)
     pub drop_threat: i32,   // undefended empty king-zone squares when the enemy holds drops
+    /// Enemy pocket pieces by type added to the king-danger attack units, when the king zone has
+    /// an undefended square they can be dropped on.
+    pub drop_danger: i32,
+    /// Taper each board by its own phase (pieces on that board plus both pockets on it) instead
+    /// of one phase summed over both boards. A flag: 0 = summed (old), anything else = per board.
+    pub phase_board: i32,
     /// Piece values in centipawns: pawn, knight, bishop, rook, queen. Not a percent.
     pub values: [i32; 5],
 }
@@ -47,6 +53,8 @@ impl Weights {
         shelter: 100,
         king_danger: 100,
         drop_threat: 100,
+        drop_danger: 0,
+        phase_board: 0,
         values: VALUES,
     };
 
@@ -63,6 +71,8 @@ impl Weights {
         shelter: 0,
         king_danger: 0,
         drop_threat: 0,
+        drop_danger: 0,
+        phase_board: 0,
         values: VALUES,
     };
 }
@@ -379,12 +389,33 @@ fn king_danger(board: &Crazyhouse, color: Color, zone: u64, own: &Attacks, enemy
         0
     };
     let undefended = zone & !own.defends;
-    let attack_units = enemy.zone_units;
+    let mut attack_units = enemy.zone_units;
     let vulnerable = count(undefended & enemy.attacks);
     let drop_targets = count(undefended & droppable);
+    if w.drop_danger != 0 && drop_targets > 0 {
+        attack_units += drop_units(board, !color, undefended & !occ, w.drop_danger);
+    }
     let attack = scale(2 * attack_units * attack_units + 12 * vulnerable, w.king_danger);
     let drops = scale(20 * drop_targets, w.drop_threat);
     (attack + drops).min(800)
+}
+
+/// Attack units for the pieces `dropper` holds on this board, which could be dropped on the
+/// undefended empty zone squares `targets`: pawn 1 (not on the back ranks), knight 2, bishop 1,
+/// rook 2, queen 4, at most 8 in all, scaled by `percent`.
+#[inline(always)]
+fn drop_units(board: &Crazyhouse, dropper: Color, targets: u64, percent: i32) -> i32 {
+    let Some(p) = board.pockets() else {
+        return 0;
+    };
+    let p = &p[dropper];
+    let pawn_ok = targets & !Bitboard::BACKRANKS.0 != 0;
+    let units = if pawn_ok { p.pawn as i32 } else { 0 }
+        + 2 * p.knight as i32
+        + p.bishop as i32
+        + 2 * p.rook as i32
+        + 4 * p.queen as i32;
+    scale(units.min(8), percent)
 }
 
 /// Both colours on one board: [white, black] scores and phase contributions.
@@ -441,10 +472,28 @@ fn evaluate_impl(game: &Game, w: &Weights) -> i32 {
     let [(aw, paw), (ab, pab)] = board_terms(a, wait(0), wait(3), w);
     let [(bw, pbw), (bb, pbb)] = board_terms(b, wait(1), wait(2), w);
 
-    let mg = aw.0 + bb.0 - ab.0 - bw.0;
-    let eg = aw.1 + bb.1 - ab.1 - bw.1;
-    let phase = (paw + pab + pbw + pbb).min(MAX_PHASE);
-    (mg * phase + eg * (MAX_PHASE - phase)) / MAX_PHASE
+    if w.phase_board == 0 {
+        let mg = aw.0 + bb.0 - ab.0 - bw.0;
+        let eg = aw.1 + bb.1 - ab.1 - bw.1;
+        let phase = (paw + pab + pbw + pbb).min(MAX_PHASE);
+        return (mg * phase + eg * (MAX_PHASE - phase)) / MAX_PHASE;
+    }
+    // Per board: pieces on the board plus pieces in either pocket on it, capped at one full set.
+    let taper = |board: &Crazyhouse, on_board: i32, mg: i32, eg: i32| {
+        let phase = (on_board + pocket_phase(board)).min(MAX_PHASE);
+        (mg * phase + eg * (MAX_PHASE - phase)) / MAX_PHASE
+    };
+    // The side phases are each capped at MAX_PHASE, and so is the sum, so this equals the
+    // uncapped total.
+    taper(a, paw + pab, aw.0 - ab.0, aw.1 - ab.1) + taper(b, pbw + pbb, bb.0 - bw.0, bb.1 - bw.1)
+}
+
+/// Phase weight of the pieces in both pockets of a board.
+fn pocket_phase(board: &Crazyhouse) -> i32 {
+    board.pockets().map_or(0, |p| {
+        p.black.knight as i32 + p.black.bishop as i32 + 2 * p.black.rook as i32 + 4 * p.black.queen as i32
+            + p.white.knight as i32 + p.white.bishop as i32 + 2 * p.white.rook as i32 + 4 * p.white.queen as i32
+    })
 }
 
 /// The design evaluation.

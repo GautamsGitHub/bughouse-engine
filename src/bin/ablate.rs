@@ -1,12 +1,14 @@
 //! Ablation: evaluation variants played against each other at fixed depth.
 //!
 //! usage: ablate <openings-file[,file...]> <openings-used|all> <depth> <workers> <max-plies>
-//!               <matchup ...> [--log <file>] [--standpat]
+//!               <matchup ...> [--log <file>] [--standpat] [--skip <n>]
 //!
 //! A matchup is `CAND` (against the material-only baseline) or `CAND/BASE`. An engine spec is
 //! `material`, or `default` / `off` followed by comma-separated overrides, e.g.
 //! `default,king_danger=0,drop_threat=50`. The shorthand `-term` means `default,term=0`.
 //! `values=P:N:B:R:Q` sets the candidate's piece values in centipawns.
+//!
+//! `--skip <n>` drops the first n openings, for a fresh sample (e.g. `--skip 500`).
 //!
 //! `--standpat` plays every game with a small reference search in this file (alpha-beta plus a
 //! capture quiescence that may stand pat) instead of the engine's search. The engine's quiescence
@@ -54,6 +56,8 @@ fn set_term(w: &mut Weights, term: &str, value: i32) {
         "shelter" => &mut w.shelter,
         "king_danger" => &mut w.king_danger,
         "drop_threat" => &mut w.drop_threat,
+        "drop_danger" => &mut w.drop_danger,
+        "phase_board" => &mut w.phase_board,
         _ => panic!("unknown term {term:?}"),
     };
     *field = value;
@@ -333,6 +337,11 @@ fn main() {
         log = Some(std::fs::File::create(&args[i + 1]).expect("log file"));
         args.drain(i..=i + 1);
     }
+    let mut skip = 0;
+    if let Some(i) = args.iter().position(|a| a == "--skip") {
+        skip = args[i + 1].parse().expect("--skip <openings>");
+        args.drain(i..=i + 1);
+    }
     let standpat = if let Some(i) = args.iter().position(|a| a == "--standpat") {
         args.remove(i);
         true
@@ -341,7 +350,7 @@ fn main() {
     };
     if args.len() < 7 {
         eprintln!(
-            "usage: ablate <openings-file[,file...]> <openings-used|all> <depth> <workers> <max-plies> <matchup ...> [--log <file>] [--standpat]"
+            "usage: ablate <openings-file[,file...]> <openings-used|all> <depth> <workers> <max-plies> <matchup ...> [--log <file>] [--standpat] [--skip <n>]"
         );
         std::process::exit(2);
     }
@@ -356,6 +365,7 @@ fn main() {
             openings.push(Game::from_fens(a.trim(), b.trim()).expect("opening FEN"));
         }
     }
+    openings.drain(..skip.min(openings.len()));
     if args[2] != "all" {
         openings.truncate(args[2].parse().expect("openings-used"));
     }
