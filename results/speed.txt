@@ -1,0 +1,45 @@
+Speed work (agent D, branch wave2-speed). Search output is unchanged; only nodes per second changes.
+
+Benchmarks: bench search ../bench/positions10.txt 6 1 (1 thread, depth 6, 1,646,212 nodes every run)
+and bench prof ../bench/positions10.txt 200 (ns per call). The machine was shared with another agent,
+so load changed between runs. Treat single numbers as +-10%. The final comparison alternated the two
+binaries in the same window.
+
+Step                                   nps (1 thread)   push quiet  push capture  evaluate  legal_moves
+0 master (8baa5b5)                     1.01-1.02 M      341 ns      762 ns        574 ns    219 ns
+a target-cpu=native (.cargo/config)    1.02-1.03 M      336         695           586       223
+b pockets edited in place              1.09-1.11 M      340         392           579       221
+c quick legal-move probe in terminal   1.16-1.17 M      161         223           577       228
+d incremental Zobrist in push          1.22-1.23 M      122         126           584       227
+e release profile lto=fat, cgu=1       1.47-1.49 M      132         134           338       216
+
+Alternating runs at the end, same load: no-LTO (a-d) about 1.23 M against fat LTO about 1.49 M;
+thin LTO about 1.25 M (not worth it). Master against final, interleaved under load: 0.79-0.85 M
+against 1.12-1.30 M. In total, about 1.45x to 1.55x nps on 1 thread.
+
+What each change does
+a  .cargo/config.toml: rustflags -C target-cpu=native. Close to no effect on its own on this CPU
+   (the earlier memo's +25% on eval did not reproduce). Kept because it is harmless, but it makes
+   binaries specific to this machine's CPU.
+b  Vendored shakmaty 0.30.3 (vendor/shakmaty, [patch.crates-io] in Cargo.toml) with one added
+   method, Crazyhouse::pockets_mut. Game::push no longer does two to_setup/from_setup rebuilds per
+   capture. Exactness detail: the old rebuild used EnPassantMode::Legal, which dropped an ep square
+   that was pseudo-legal but not legal and so changed the hash. add_to_pocket still rebuilds in
+   that rare case.
+c  terminal_result_for: out of check, a safe king step, an unpinned knight move or an unpinned
+   single pawn push proves the board is not over, so the full legal_moves call is skipped on most
+   plies, mainly when pockets are empty.
+d  push updates board hashes incrementally: one pocket key for the partner board, and a diff of
+   the old and new board (changed squares, promoted, pockets, castling, ep, turn) for the mover.
+   tests/hash.rs gains a random-playout test (200 games x up to 300 plies) that checks
+   hash() == hash_from_scratch() after every push.
+e  [profile.release] lto = "fat", codegen-units = 1. The biggest single gain (eval 580 -> 340 ns,
+   mainly from cross-crate inlining). Cost: the release build of one binary takes about 25 s
+   instead of 15 s, and `cargo test --release` takes about 2 min instead of about 11 s, because
+   every test binary is LTO-linked.
+
+Identity check (after every step): bench detail at 1 thread, comparing per position the best move,
+score, nodes, seldepth and qnodes against master's output:
+  bench detail ../bench/positions10.txt 6 1          (10 positions, depth 6)
+  bench detail tests/data/eval_positions.txt 5 1     (60 positions, depth 5)
+Identical at every step (a-e), including target-cpu=native. cargo test --release: 31 passed.
