@@ -39,3 +39,9 @@ Tactics
   pawn-shield-break    d4 41k             d4 35k             d4 35k             d4 35k
   (exact reference: smothered-3 d9 146.6M 37 s, backrank-interpose d9 20.4M 5.2 s.)
   checkorder and checkext do not pay: checkext costs ~2.5x nodes and found the mate-in-3 later, not earlier.
+
+Match (bench match openings/balanced1000.txt 120 60 2 300 lmrgrade,lmp default), 60 pairs at 60 ms/move:
+  lmrgrade,lmp vs default: W 83 D 2 L 35, Elo +147 [+85, +220] paired, penta [5, 0, 25, 2, 28], team1 51%.
+
+Default change (separate commit): lmr_grade and lmp on. Old behaviour: "nolmrgrade,nolmp".
+checkorder and checkext stay off.

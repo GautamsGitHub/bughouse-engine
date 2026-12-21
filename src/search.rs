@@ -17,7 +17,8 @@
 //!
 //! There is deliberately no null-move or futility pruning: passing is not free in bughouse (the
 //! partner board keeps moving and pockets fill up), and quiet moves can change material through
-//! drops and handovers.
+//! drops and handovers. Selectivity comes from graded LMR and late-move pruning of quiet
+//! non-checking moves at depth 1-2 (`lmr_grade`, `lmp`).
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -105,10 +106,12 @@ pub struct Options {
     /// default (results/qchecks.txt).
     pub qchecks: bool,
     /// LMR (with `lmr` on): the reduction grows with depth and move index (a log-log table),
-    /// one ply less for killers, checks and moves with good history. Off: one flat ply.
+    /// one ply less for killers and moves with good history. Off: one flat ply. On by default
+    /// with `lmp` (results/depth-selectivity.txt: 3.6x faster to depth 7, +147 at 60 ms).
     pub lmr_grade: bool,
     /// Late-move pruning: at depth 1-2, when not in check, skip quiet moves that do not give
-    /// check (drops included) beyond a move-count threshold. Changes fixed-depth results.
+    /// check (drops included) beyond a move-count threshold. Changes fixed-depth results. On by
+    /// default.
     pub lmp: bool,
     /// Order quiet moves that give check (drops included) right after the killers.
     pub check_order: bool,
@@ -148,8 +151,8 @@ impl Default for Options {
             parity: false,
             qreply: false,
             qchecks: true,
-            lmr_grade: false,
-            lmp: false,
+            lmr_grade: true,
+            lmp: true,
             check_order: false,
             check_ext: false,
         }
