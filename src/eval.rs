@@ -99,231 +99,351 @@ fn file_of(sq: Square) -> i32 {
     u32::from(sq) as i32 % 8
 }
 
-fn rank_of(sq: Square, color: Color) -> i32 {
-    let r = u32::from(sq) as i32 / 8;
-    if color == Color::White {
-        r
-    } else {
-        7 - r
-    }
+/// Rank of square index `sq` from `color`'s side (0 = own back rank).
+const fn rel_rank(sq: usize, color: usize) -> i32 {
+    let r = (sq / 8) as i32;
+    if color == 0 { r } else { 7 - r }
+}
+
+// Precomputed masks, indexed by [colour (0 = white)][square] where they depend on colour.
+
+const FILE_A: u64 = 0x0101_0101_0101_0101;
+const FILE_H: u64 = FILE_A << 7;
+
+const fn file_mask(f: i32) -> u64 {
+    if f < 0 || f > 7 { 0 } else { FILE_A << f }
 }
 
 /// Distance from the centre: 0 on the four central squares, 3 in a corner.
-fn centre_distance(sq: Square) -> i32 {
-    let f = file_of(sq);
-    let r = u32::from(sq) as i32 / 8;
-    (2 * f - 7).abs().max((2 * r - 7).abs()) / 2
+const CENTRE_DISTANCE: [i32; 64] = {
+    let mut t = [0; 64];
+    let mut sq = 0;
+    while sq < 64 {
+        let f = (sq % 8) as i32;
+        let r = (sq / 8) as i32;
+        let df = (2 * f - 7).abs();
+        let dr = (2 * r - 7).abs();
+        t[sq] = (if df > dr { df } else { dr }) / 2;
+        sq += 1;
+    }
+    t
+};
+
+/// Squares on the same or adjacent files strictly ahead of a pawn, from its colour's side:
+/// a pawn is passed when no enemy pawn stands there.
+const PASSED_SPAN: [[u64; 64]; 2] = {
+    let mut t = [[0u64; 64]; 2];
+    let mut c = 0;
+    while c < 2 {
+        let mut sq = 0;
+        while sq < 64 {
+            let f = (sq % 8) as i32;
+            let files = file_mask(f - 1) | file_mask(f) | file_mask(f + 1);
+            let mut ahead = 0u64;
+            let mut s = 0;
+            while s < 64 {
+                if rel_rank(s, c) > rel_rank(sq, c) {
+                    ahead |= 1u64 << s;
+                }
+                s += 1;
+            }
+            t[c][sq] = files & ahead;
+            sq += 1;
+        }
+        c += 1;
+    }
+    t
+};
+
+/// Files next to file f.
+const ADJACENT_FILES: [u64; 8] = {
+    let mut t = [0u64; 8];
+    let mut f = 0;
+    while f < 8 {
+        t[f as usize] = file_mask(f - 1) | file_mask(f + 1);
+        f += 1;
+    }
+    t
+};
+
+/// Shelter squares for a king: the king's file and its neighbours, one or two ranks ahead.
+const SHELTER: [[u64; 64]; 2] = {
+    let mut t = [[0u64; 64]; 2];
+    let mut c = 0;
+    while c < 2 {
+        let mut k = 0;
+        while k < 64 {
+            let f = (k % 8) as i32;
+            let files = file_mask(f - 1) | file_mask(f) | file_mask(f + 1);
+            let mut m = 0u64;
+            let mut s = 0;
+            while s < 64 {
+                let d = rel_rank(s, c) - rel_rank(k, c);
+                if d >= 1 && d <= 2 {
+                    m |= 1u64 << s;
+                }
+                s += 1;
+            }
+            t[c][k] = files & m;
+            k += 1;
+        }
+        c += 1;
+    }
+    t
+};
+
+/// Squares attacked by `color`'s pawns, as two sets (towards the a-file and towards the h-file),
+/// so a square attacked by two pawns is counted twice when both are counted.
+#[inline(always)]
+fn pawn_attack_sets(pawns: u64, color: Color) -> (u64, u64) {
+    match color {
+        Color::White => ((pawns & !FILE_A) << 7, (pawns & !FILE_H) << 9),
+        Color::Black => ((pawns & !FILE_A) >> 9, (pawns & !FILE_H) >> 7),
+    }
+}
+
+#[inline(always)]
+fn count(bb: u64) -> i32 {
+    bb.count_ones() as i32
 }
 
 /// Percent of a pocket piece's value counted, by plies until the holder's next turn (0..=3).
 const WAIT_PERCENT: [i32; 4] = [100, 100, 90, 80];
 
-/// Terms for one colour on one board. Returns (middlegame, endgame) and the phase contribution.
-fn side_score(board: &Crazyhouse, color: Color, wait_pct: i32, w: &Weights) -> (Score, i32) {
+/// Attack information for one colour on one board, shared between mobility and king danger.
+#[derive(Clone, Copy, Default)]
+struct Attacks {
+    /// Squares attacked by any piece except the king (the king does not defend its own zone).
+    defends: u64,
+    /// Squares attacked by any piece including the king.
+    attacks: u64,
+    /// Sum over the enemy king's zone squares of the number of our pieces attacking each.
+    zone_units: i32,
+}
+
+/// Every term except king danger for one colour on one board, plus its attack information.
+/// `enemy_zone` is the enemy king's zone (empty without a king). Returns (mg, eg), the phase
+/// contribution, and the attacks.
+#[inline(always)]
+fn side_terms(board: &Crazyhouse, color: Color, wait_pct: i32, enemy_zone: u64, w: &Weights) -> (Score, i32, Attacks) {
     let mut mg = 0;
     let mut eg = 0;
     let mut phase = 0;
     let bd = board.board();
+    let ci = color as usize ^ 1; // shakmaty: Black = 0, White = 1; tables use White = 0.
     let occ = bd.occupied();
     let own = bd.by_color(color);
-    let enemy_pawns = bd.by_piece(Piece { color: !color, role: Role::Pawn });
-    let own_pawns = bd.by_piece(Piece { color, role: Role::Pawn });
-    let pockets = board.pockets();
+    let not_own = !own;
+    let own_pawns = bd.by_piece(Piece { color, role: Role::Pawn }).0;
+    let enemy_pawns = bd.by_piece(Piece { color: !color, role: Role::Pawn }).0;
 
     // Material: board pieces at full value, pocket pieces discounted by waiting time.
+    let pocket = board.pockets().map(|p| p[color]);
+    let pawn_pct = scale(90, w.pocket_pawn) + (100 - w.pocket_pawn);
+    let wait = scale(wait_pct, 100);
     for role in [Role::Pawn, Role::Knight, Role::Bishop, Role::Rook, Role::Queen] {
-        let piece = Piece { color, role };
-        let on_board = bd.by_piece(piece).count() as i32;
-        let in_pocket = pockets.map_or(0, |p| p[piece] as i32);
-        let pct = if role == Role::Pawn { scale(90, w.pocket_pawn) + (100 - w.pocket_pawn) } else { 100 };
-        let pct = scale(pct, 100) * scale(wait_pct, 100) / 100;
-        let v = value_in(&w.values, role);
-        let pocket_value = in_pocket * v * pct / 100;
-        mg += on_board * v + pocket_value;
-        eg += on_board * v + pocket_value;
+        let on_board = (bd.by_role(role) & own).count() as i32;
+        let in_pocket = pocket.map_or(0, |p| p[role] as i32);
+        let pct = if role == Role::Pawn { pawn_pct } else { 100 };
+        let pct = scale(pct, 100) * wait / 100;
+        let v = w.values[role as usize - 1];
+        let total = on_board * v + in_pocket * v * pct / 100;
+        mg += total;
+        eg += total;
         phase += on_board * phase_weight(role);
     }
 
+    let mut att = Attacks::default();
+
+    // Pawn attacks feed king danger only.
+    let (pw, pe) = pawn_attack_sets(own_pawns, color);
+    att.defends = pw | pe;
+    att.zone_units = count(pw & enemy_zone) + count(pe & enemy_zone);
+
     // Centralisation and mobility.
     for sq in bd.by_piece(Piece { color, role: Role::Knight }) {
-        let mob = (attacks::knight_attacks(sq) & !own).count() as i32;
-        mg += scale(4 * mob, w.mobility) - scale(4 * centre_distance(sq), w.centre);
-        eg += scale(4 * mob, w.mobility) - scale(2 * centre_distance(sq), w.centre);
+        let a = attacks::knight_attacks(sq);
+        let mob = (a & not_own).count() as i32;
+        let cd = CENTRE_DISTANCE[sq as usize];
+        mg += scale(4 * mob, w.mobility) - scale(4 * cd, w.centre);
+        eg += scale(4 * mob, w.mobility) - scale(2 * cd, w.centre);
+        att.defends |= a.0;
+        att.zone_units += count(a.0 & enemy_zone);
     }
     let bishops = bd.by_piece(Piece { color, role: Role::Bishop });
     for sq in bishops {
-        let mob = (attacks::bishop_attacks(sq, occ) & !own).count() as i32;
-        mg += scale(5 * mob, w.mobility) - scale(2 * centre_distance(sq), w.centre);
-        eg += scale(4 * mob, w.mobility) - scale(centre_distance(sq), w.centre);
+        let a = attacks::bishop_attacks(sq, occ);
+        let mob = (a & not_own).count() as i32;
+        let cd = CENTRE_DISTANCE[sq as usize];
+        mg += scale(5 * mob, w.mobility) - scale(2 * cd, w.centre);
+        eg += scale(4 * mob, w.mobility) - scale(cd, w.centre);
+        att.defends |= a.0;
+        att.zone_units += count(a.0 & enemy_zone);
     }
-    if bishops.count() >= 2 {
+    if bishops.more_than_one() {
         mg += scale(30, w.bishop_pair);
         eg += scale(50, w.bishop_pair);
     }
     for sq in bd.by_piece(Piece { color, role: Role::Rook }) {
-        let mob = (attacks::rook_attacks(sq, occ) & !own).count() as i32;
+        let a = attacks::rook_attacks(sq, occ);
+        let mob = (a & not_own).count() as i32;
         mg += scale(2 * mob, w.mobility);
         eg += scale(3 * mob, w.mobility);
-        let file_mask = Bitboard::from_file(file_of(sq).try_into().unwrap());
-        if (own_pawns & file_mask).is_empty() {
-            let bonus = if (enemy_pawns & file_mask).is_empty() { 20 } else { 10 };
+        let file = file_mask(file_of(sq));
+        if own_pawns & file == 0 {
+            let bonus = if enemy_pawns & file == 0 { 20 } else { 10 };
             mg += scale(bonus, w.rook_files);
         }
+        att.defends |= a.0;
+        att.zone_units += count(a.0 & enemy_zone);
     }
     for sq in bd.by_piece(Piece { color, role: Role::Queen }) {
-        let mob = (attacks::queen_attacks(sq, occ) & !own).count() as i32;
+        let a = attacks::queen_attacks(sq, occ);
+        let mob = (a & not_own).count() as i32;
         mg += scale(mob, w.mobility);
         eg += scale(2 * mob, w.mobility);
+        att.defends |= a.0;
+        att.zone_units += count(a.0 & enemy_zone);
+    }
+    att.attacks = att.defends;
+    let king = bd.king_of(color);
+    if let Some(k) = king {
+        let a = attacks::king_attacks(k).0;
+        att.attacks |= a;
+        att.zone_units += count(a & enemy_zone);
     }
 
-    // Pawn structure: passed, doubled, isolated.
-    for sq in own_pawns {
-        let f = file_of(sq);
-        let r = rank_of(sq, color);
-        let blockers = enemy_pawns & pawns_ahead(f, r, color);
-        if blockers.is_empty() {
+    // Pawn structure: passed, isolated, doubled.
+    let mut pawns = own_pawns;
+    while pawns != 0 {
+        let sq = pawns.trailing_zeros() as usize;
+        pawns &= pawns - 1;
+        if enemy_pawns & PASSED_SPAN[ci][sq] == 0 {
+            let r = rel_rank(sq, ci);
             mg += scale(10 + 5 * r, w.passed);
             eg += scale(20 + 15 * r, w.passed);
         }
-        if (own_pawns & adjacent_files(f)).is_empty() {
+        if own_pawns & ADJACENT_FILES[sq % 8] == 0 {
             mg -= scale(10, w.structure);
             eg -= scale(15, w.structure);
         }
     }
-    for f in 0..8 {
-        let on_file = (own_pawns & Bitboard::from_file(f.try_into().unwrap())).count() as i32;
-        if on_file > 1 {
-            mg -= scale(10 * (on_file - 1), w.structure);
-            eg -= scale(20 * (on_file - 1), w.structure);
+    // Doubled: only when there are more pawns than files holding them.
+    let mut files = own_pawns | (own_pawns >> 32);
+    files |= files >> 16;
+    files |= files >> 8;
+    files &= 0xff;
+    if count(own_pawns) > count(files) {
+        while files != 0 {
+            let f = files.trailing_zeros();
+            files &= files - 1;
+            let on_file = count(own_pawns & (FILE_A << f));
+            if on_file > 1 {
+                mg -= scale(10 * (on_file - 1), w.structure);
+                eg -= scale(20 * (on_file - 1), w.structure);
+            }
         }
     }
 
     // King shelter in the middlegame.
-    if let Some(king) = bd.king_of(color) {
-        let f = file_of(king);
-        let mut shelter = 0;
-        for nf in (f - 1)..=(f + 1) {
-            if !(0..8).contains(&nf) {
-                continue;
-            }
-            for sq in own_pawns & Bitboard::from_file(nf.try_into().unwrap()) {
-                let r = rank_of(sq, color) - rank_of(king, color);
-                if (1..=2).contains(&r) {
-                    shelter += 1;
-                }
-            }
-        }
+    if let Some(k) = king {
+        let shelter = count(own_pawns & SHELTER[ci][k as usize]);
         mg += scale(10 * shelter, w.shelter);
     }
-    mg -= king_danger(board, color, w);
 
-    ((mg, eg), phase.min(MAX_PHASE))
+    ((mg, eg), phase.min(MAX_PHASE), att)
 }
 
 /// Vulnerable squares around `color`'s king, as a penalty in centipawns.
 ///
 /// A king-zone square is vulnerable when the enemy attacks it and none of our pieces defend it.
 /// The king does not defend itself. When the enemy holds pieces in its pocket on this board, an
-/// undefended empty zone square is a drop target even if nothing attacks it yet.
-fn king_danger(board: &Crazyhouse, color: Color, w: &Weights) -> i32 {
-    let bd = board.board();
-    let Some(king) = bd.king_of(color) else {
+/// undefended empty zone square is a drop target even if nothing attacks it yet. Attack units are
+/// the number of (enemy piece, zone square) attack pairs.
+#[inline(always)]
+fn king_danger(board: &Crazyhouse, color: Color, zone: u64, own: &Attacks, enemy: &Attacks, w: &Weights) -> i32 {
+    if zone == 0 {
         return 0;
-    };
-    let occ = bd.occupied();
-    let enemy = !color;
-    let king_piece = bd.by_piece(Piece { color, role: Role::King });
-    let (enemy_pawn_drops, enemy_piece_drops): (i32, i32) = board.pockets().map_or((0, 0), |p| {
-        let pawns = p[Piece { color: enemy, role: Role::Pawn }] as i32;
-        let pieces = [Role::Knight, Role::Bishop, Role::Rook, Role::Queen]
-            .iter()
-            .map(|&r| p[Piece { color: enemy, role: r }] as i32)
-            .sum();
-        (pawns, pieces)
+    }
+    let occ = board.board().occupied().0;
+    let (enemy_pawn_drops, enemy_piece_drops) = board.pockets().map_or((0, 0), |p| {
+        let p = &p[!color];
+        (p.pawn, p.knight as u32 + p.bishop as u32 + p.rook as u32 + p.queen as u32)
     });
     // Squares the enemy can drop on: pawns cannot be dropped on the first or last rank.
     let droppable = if enemy_piece_drops > 0 {
         !occ
     } else if enemy_pawn_drops > 0 {
-        !occ & !Bitboard::BACKRANKS
+        !occ & !Bitboard::BACKRANKS.0
     } else {
-        Bitboard::EMPTY
+        0
     };
-
-    let mut attack_units = 0;
-    let mut vulnerable = 0;
-    let mut drop_targets = 0;
-    for sq in attacks::king_attacks(king) {
-        let attackers = bd.attacks_to(sq, enemy, occ).count() as i32;
-        let defenders = (bd.attacks_to(sq, color, occ) & !king_piece).count() as i32;
-        attack_units += attackers;
-        if defenders == 0 {
-            if attackers > 0 {
-                vulnerable += 1;
-            }
-            if droppable.contains(sq) {
-                drop_targets += 1;
-            }
-        }
-    }
+    let undefended = zone & !own.defends;
+    let attack_units = enemy.zone_units;
+    let vulnerable = count(undefended & enemy.attacks);
+    let drop_targets = count(undefended & droppable);
     let attack = scale(2 * attack_units * attack_units + 12 * vulnerable, w.king_danger);
     let drops = scale(20 * drop_targets, w.drop_threat);
     (attack + drops).min(800)
 }
 
-/// Squares on the same or adjacent files at a higher rank than `rank` for `color`.
-fn pawns_ahead(f: i32, rank: i32, color: Color) -> Bitboard {
-    let mut mask = Bitboard::EMPTY;
-    for nf in (f - 1)..=(f + 1) {
-        if !(0..8).contains(&nf) {
-            continue;
-        }
-        let file = Bitboard::from_file(nf.try_into().unwrap());
-        for r in (rank + 1)..8 {
-            let rr = if color == Color::White { r } else { 7 - r };
-            mask |= file & Bitboard::from_rank(rr.try_into().unwrap());
-        }
-    }
-    mask
-}
-
-fn adjacent_files(f: i32) -> Bitboard {
-    let mut mask = Bitboard::EMPTY;
-    for nf in [f - 1, f + 1] {
-        if (0..8).contains(&nf) {
-            mask |= Bitboard::from_file(nf.try_into().unwrap());
-        }
-    }
-    mask
+/// Both colours on one board: [white, black] scores and phase contributions.
+#[inline(always)]
+fn board_terms(board: &Crazyhouse, wait_white: i32, wait_black: i32, w: &Weights) -> [(Score, i32); 2] {
+    let bd = board.board();
+    let zone = |c: Color| bd.king_of(c).map_or(0, |k| attacks::king_attacks(k).0);
+    let (zw, zb) = (zone(Color::White), zone(Color::Black));
+    let ((mut sw, pw), aw) = {
+        let (s, p, a) = side_terms(board, Color::White, wait_white, zb, w);
+        ((s, p), a)
+    };
+    let ((mut sb, pb), ab) = {
+        let (s, p, a) = side_terms(board, Color::Black, wait_black, zw, w);
+        ((s, p), a)
+    };
+    sw.0 -= king_danger(board, Color::White, zw, &aw, &ab, w);
+    sb.0 -= king_danger(board, Color::Black, zb, &ab, &aw, w);
+    [(sw, pw), (sb, pb)]
 }
 
 /// Team 1 (A-White + B-Black) minus team 2 (A-Black + B-White), in centipawns, with weights.
 pub fn evaluate_with(game: &Game, w: &Weights) -> i32 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("popcnt") {
+            // SAFETY: the CPU supports POPCNT, checked just above.
+            return unsafe { evaluate_popcnt(game, w) };
+        }
+    }
+    evaluate_impl(game, w)
+}
+
+/// The same code compiled with the POPCNT instruction: the default x86-64 target lacks it, and
+/// the evaluation counts many bitboards.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn evaluate_popcnt(game: &Game, w: &Weights) -> i32 {
+    evaluate_impl(game, w)
+}
+
+#[inline(always)]
+fn evaluate_impl(game: &Game, w: &Weights) -> i32 {
     let [a, b] = &game.boards;
     let phase_now = game.phase as i32;
-    let wait = |board: usize, color: Color| {
-        let idx = SEATS.iter().position(|&s| s == (board, color)).unwrap() as i32;
+    // Seat index in the fixed order: A-White 0, B-White 1, B-Black 2, A-Black 3.
+    let wait = |idx: i32| {
         let pct = WAIT_PERCENT[((idx - phase_now).rem_euclid(4)) as usize];
         // Scale the discount, not the percent: weight 0 means no discount.
         100 - scale(100 - pct, w.pocket_wait)
     };
+    debug_assert_eq!(SEATS, [(0, Color::White), (1, Color::White), (1, Color::Black), (0, Color::Black)]);
 
-    let parts = [
-        (side_score(a, Color::White, wait(0, Color::White), w), 1),  // A-White: team 1
-        (side_score(b, Color::Black, wait(1, Color::Black), w), 1),  // B-Black: team 1
-        (side_score(a, Color::Black, wait(0, Color::Black), w), -1), // A-Black: team 2
-        (side_score(b, Color::White, wait(1, Color::White), w), -1), // B-White: team 2
-    ];
+    let [(aw, paw), (ab, pab)] = board_terms(a, wait(0), wait(3), w);
+    let [(bw, pbw), (bb, pbb)] = board_terms(b, wait(1), wait(2), w);
 
-    let mut mg = 0;
-    let mut eg = 0;
-    let mut phase = 0;
-    for ((score, p), sign) in parts {
-        mg += sign * score.0;
-        eg += sign * score.1;
-        phase += p;
-    }
-    let phase = phase.min(MAX_PHASE);
+    let mg = aw.0 + bb.0 - ab.0 - bw.0;
+    let eg = aw.1 + bb.1 - ab.1 - bw.1;
+    let phase = (paw + pab + pbw + pbb).min(MAX_PHASE);
     (mg * phase + eg * (MAX_PHASE - phase)) / MAX_PHASE
 }
 
