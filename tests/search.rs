@@ -33,7 +33,7 @@ fn heuristics_keep_fixed_depth_score() {
         let g = game(line);
         for depth in [2, 3] {
             let plain = score(&g, depth, 1, Options::plain(), &evaluate);
-            let full = score(&g, depth, 1, Options::default(), &evaluate);
+            let full = score(&g, depth, 1, no_lmr(), &evaluate);
             assert_eq!(plain, full, "depth {depth} on {line}");
         }
     }
@@ -44,7 +44,7 @@ fn heuristics_keep_fixed_depth_score_depth4_threads() {
     // Material eval keeps this fast; several threads share the TT and the root bounds.
     let g = game(POSITIONS[0]);
     let plain = score(&g, 4, 1, Options::plain(), &evaluate_material);
-    let full = score(&g, 4, 3, Options::default(), &evaluate_material);
+    let full = score(&g, 4, 3, no_lmr(), &evaluate_material);
     assert_eq!(plain, full);
 }
 
@@ -63,4 +63,9 @@ fn reused_table_still_finds_mate() {
         // Mate on the first ply: the mated node is at ply 1. A TT hit must not shift the distance.
         assert_eq!(res.score, MATE - 1);
     }
+}
+
+/// Default options without late move reductions, which change fixed-depth scores by design.
+fn no_lmr() -> Options {
+    Options::parse("nolmr").unwrap()
 }

@@ -62,7 +62,8 @@ pub struct Options {
     pub pvs: bool,
     /// Order root moves by the previous iteration's subtree sizes.
     pub root_order: bool,
-    /// Late move reductions for quiet moves. Off by default: it changes fixed-depth results.
+    /// Late move reductions for quiet moves. On by default (about 3x fewer nodes at depth 5, no
+    /// strength loss in play). It changes fixed-depth results, so `plain` turns it off.
     pub lmr: bool,
     /// Quiescence variant.
     pub qmode: QMode,
@@ -104,7 +105,7 @@ impl Default for Options {
             history: true,
             pvs: true,
             root_order: true,
-            lmr: false,
+            lmr: true,
             qmode: QMode::StandPat,
             delta: true,
             qlite: false,
