@@ -146,8 +146,8 @@ fn same_team_twice_matches_brute_force_minimax() {
             let want = brute(&g, 3);
             assert_not_mate(want);
             let plain = score(&g, 3, 1, Options::plain());
-            let full = score(&g, 3, 1, Options::parse("nolmr").unwrap());
-            let threads = score(&g, 3, 3, Options::parse("nolmr").unwrap());
+            let full = score(&g, 3, 1, Options::exact());
+            let threads = score(&g, 3, 3, Options::exact());
             assert_eq!(plain, want, "{order:?} plain d3 {line}");
             assert_eq!(full, want, "{order:?} pvs+tt d3 {line}");
             assert_eq!(threads, want, "{order:?} 3 threads d3 {line}");
@@ -169,7 +169,7 @@ fn heuristics_keep_fixed_depth_score_every_order() {
                 }
                 let g = Game::from_parts_with(g.boards.clone(), phase, None, order);
                 let plain = score(&g, 4, 1, Options::plain());
-                let full = score(&g, 4, 2, Options::parse("nolmr").unwrap());
+                let full = score(&g, 4, 2, Options::exact());
                 assert_eq!(plain, full, "{order:?} phase {phase} d4 {line}");
             }
         }
