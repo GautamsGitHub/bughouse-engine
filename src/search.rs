@@ -9,6 +9,11 @@
 //! shared counter. The best move and its score are shared under a mutex. The transposition table
 //! is shared by all threads with lockless entries; killers and history are per thread.
 //!
+//! Quiescence (see `QMode`) searches captures with a stand-pat: the side to move's team may stop at
+//! the static score, so at a team 1 node it raises alpha and at a team 2 node it lowers beta.
+//! `QMode::Pass` refines this for handovers between boards; the old capture-only search without
+//! stand-pat (`QMode::Forced`) is kept for comparison.
+//!
 //! There is deliberately no null-move or futility pruning: passing is not free in bughouse (the
 //! partner board keeps moving and pockets fill up), and quiet moves can change material through
 //! drops and handovers.
@@ -95,7 +100,7 @@ impl Default for Options {
             pvs: true,
             root_order: true,
             lmr: false,
-            qmode: QMode::Forced,
+            qmode: QMode::StandPat,
             delta: true,
             qlite: false,
             qsee: false,
