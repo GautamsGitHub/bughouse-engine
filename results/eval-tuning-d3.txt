@@ -1,0 +1,48 @@
+Eval tuning at depth 3, reference search with stand-pat (ablate --standpat), December 2026
+=========================================================================================
+
+Baseline: Weights::DEFAULT as of commit d4b2777 (pocket_wait = 0, phase_board = 0,
+drop_danger = 0, everything else 100). "X/default" is the variant X against that default; Elo is
+for X. Each opening is played twice with the teams swapped; error bars are 95% from the
+pentanomial statistics (the opening pair is the sample). Fixed depth 3, max 300 plies,
+6 worker threads on a shared machine.
+
+New terms (src/eval.rs):
+- phase_board (flag): taper each board by its own phase = pieces on that board plus pieces in
+  both pockets on it, capped at 24. The old taper sums both boards and caps at 24, so the
+  endgame weights almost never apply.
+- drop_danger (percent): if the king zone has an undefended empty square the enemy can drop on,
+  add the enemy's pocket pieces on that board to the king-danger attack units
+  (P 1 [not if only back-rank targets], N 2, B 1, R 2, Q 4; at most 8) before squaring.
+
+Run 1: openings 1-150 of openings/balanced1000.txt
+---------------------------------------------------
+reproduce: ablate openings/balanced1000.txt 150 3 6 300 default,phase_board=100/default \
+  default,mobility=150/default default,mobility=200/default default,drop_danger=100/default \
+  --standpat --log results/eval-tuning-d3.games.tsv
+
+depth 3 (reference search with stand-pat), 150 openings x 2 colours per matchup, max 300 plies, 1503s
+default,phase_board=100/default          n  300 | W  143 D   2 L  155 | score 0.480 | Elo   -14 +/-  39 (tri) +/-  26 (penta) | LOS  15.1% | penta [20, 0, 116, 0, 14] | team1 22% | plies 99, 2 capped
+default,mobility=150/default             n  300 | W  153 D   0 L  147 | score 0.510 | Elo    +7 +/-  39 (tri) +/-  33 (penta) | LOS  66.3% | penta [24, 0, 99, 0, 27] | team1 23% | plies 96, 0 capped
+default,mobility=200/default             n  300 | W  148 D   0 L  152 | score 0.493 | Elo    -5 +/-  39 (tri) +/-  29 (penta) | LOS  37.9% | penta [22, 0, 108, 0, 20] | team1 20% | plies 94, 0 capped
+default,drop_danger=100/default          n  300 | W  158 D   3 L  139 | score 0.532 | Elo   +22 +/-  39 (tri) +/-  28 (penta) | LOS  94.0% | penta [14, 1, 110, 2, 23] | team1 21% | plies 101, 3 capped
+
+Run 2: confirmation on 150 FRESH openings (lines 501-650 of balanced1000.txt)
+----------------------------------------------------------------------------
+reproduce: ablate openings/balanced1000.txt 150 3 6 300 default,drop_danger=100/default \
+  default,drop_danger=100,drop_threat=0/default default,drop_danger=200/default \
+  --standpat --skip 500 --log results/eval-tuning-d3-fresh.games.tsv
+
+depth 3 (reference search with stand-pat), 150 openings x 2 colours per matchup, max 300 plies, 1132s
+default,drop_danger=100/default          n  300 | W  158 D   1 L  141 | score 0.528 | Elo   +20 +/-  39 (tri) +/-  30 (penta) | LOS  90.6% | penta [17, 0, 107, 1, 25] | team1 21% | plies 97, 1 capped
+default,drop_danger=100,drop_threat=0/default n  300 | W  144 D   3 L  153 | score 0.485 | Elo   -10 +/-  39 (tri) +/-  31 (penta) | LOS  25.5% | penta [25, 2, 101, 1, 21] | team1 22% | plies 94, 3 capped
+default,drop_danger=200/default          n  300 | W  134 D   1 L  165 | score 0.448 | Elo   -36 +/-  40 (tri) +/-  35 (penta) | LOS   2.0% | penta [37, 0, 91, 1, 21] | team1 22% | plies 100, 1 capped
+
+Conclusions
+-----------
+- phase_board: -14 +/- 26. No gain; left off.
+- mobility 150%: +7 +/- 33; 200%: -5 +/- 29. The current 100% is fine; unchanged.
+- drop_danger=100 (on top of drop_threat): +22 +/- 28 and +20 +/- 30 on a fresh sample, pooled
+  about +21 +/- 20. Consistent but small, so left OFF under the "large and obvious effects only"
+  policy. Replacing drop_threat with it is -10 +/- 31, and 200% is -36 +/- 35 (too strong).
+- No default changed.
