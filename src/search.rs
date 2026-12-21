@@ -66,6 +66,10 @@ pub struct Options {
     pub delta: bool,
     /// QMode::Pass only: at a node that must pass, search no captures unless they answer a capture.
     pub qlite: bool,
+    /// Stand-pat modes: skip captures that lose material to the first recapture.
+    pub qsee: bool,
+    /// Stand-pat modes: search all evasions when in check instead of standing pat.
+    pub qevasion: bool,
 }
 
 /// How quiescence treats the side to move's option of not capturing.
@@ -94,6 +98,8 @@ impl Default for Options {
             qmode: QMode::Forced,
             delta: true,
             qlite: false,
+            qsee: false,
+            qevasion: false,
         }
     }
 }
@@ -113,6 +119,8 @@ impl Options {
             qmode: Options::default().qmode,
             delta: Options::default().delta,
             qlite: Options::default().qlite,
+            qsee: Options::default().qsee,
+            qevasion: Options::default().qevasion,
         }
     }
 
@@ -144,6 +152,10 @@ impl Options {
                 "nodelta" => o.delta = false,
                 "qlite" => o.qlite = true,
                 "noqlite" => o.qlite = false,
+                "qsee" => o.qsee = true,
+                "noqsee" => o.qsee = false,
+                "qevasion" => o.qevasion = true,
+                "noqevasion" => o.qevasion = false,
                 other => return Err(format!("unknown search option {other}")),
             }
         }
@@ -744,6 +756,28 @@ fn quiescence_sp(
     }
     let maximise = game.team_to_move() == 1;
     let (idx, _) = game.seat_to_move();
+    if ctx.opts.qevasion && game.boards[idx].is_check() {
+        // In check: no stand-pat or pass; every evasion (drops included) is searched, so
+        // quiescence sees mates.
+        let mut moves = game.legal_moves();
+        order(&mut moves);
+        let mut best = if maximise { -INF } else { INF };
+        for m in moves {
+            let child = game.push(m);
+            let score = quiescence_sp(&child, alpha, beta, ply + 1, qply + 1, ctx)?;
+            if maximise {
+                best = best.max(score);
+                alpha = alpha.max(best);
+            } else {
+                best = best.min(score);
+                beta = beta.min(best);
+            }
+            if alpha >= beta {
+                break;
+            }
+        }
+        return Ok(best);
+    }
     // Standing pat here would drop the pending recapture on the other board: pass instead.
     let must_pass = ctx.opts.qmode == QMode::Pass && game.capture_pending[1 - idx];
     let mut static_eval = None;
@@ -795,7 +829,11 @@ fn quiescence_sp(
             captures[..=pos].rotate_right(1);
         }
     }
+    let prune_losing = ctx.opts.qsee && !game.boards[idx].is_check();
     for m in captures {
+        if prune_losing && obviously_losing(&game.boards[idx], &m) {
+            continue;
+        }
         if let (true, Some(s)) = (ctx.opts.delta, static_eval) {
             // The capture removes the victim and hands it to the partner's pocket.
             let gain = 2 * capture_victim_value(&m) + m.promotion().map_or(0, victim_value) + DELTA_MARGIN;
@@ -826,6 +864,21 @@ fn quiescence_sp(
         }
     }
     Ok(best)
+}
+
+/// A capture by a piece worth more than its victim onto a square the opponent defends. The
+/// defender's recapture alone loses material (and hands the bigger piece to the other team), so
+/// quiescence skips it when the side to move may stand pat or pass instead.
+fn obviously_losing(board: &shakmaty::variant::Crazyhouse, m: &Move) -> bool {
+    let Move::Normal { role, from, to, capture: Some(victim), promotion: None } = *m else {
+        return false;
+    };
+    if role == Role::King || victim_value(role) <= victim_value(victim) {
+        return false;
+    }
+    let b = board.board();
+    let occupied = b.occupied() ^ shakmaty::Bitboard::from(from);
+    b.attacks_to(to, !board.turn(), occupied).any()
 }
 
 fn capture_victim_value(m: &Move) -> i32 {
