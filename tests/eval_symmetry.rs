@@ -42,6 +42,10 @@ fn weight_sets() -> Vec<Weights> {
         Weights { pocket_wait: 0, ..d },
         Weights { pocket_wait: 100, ..d },
         Weights { king_danger: 300, drop_threat: 300, ..d },
+        Weights { phase_board: 100, ..d },
+        Weights { drop_danger: 100, ..d },
+        Weights { drop_danger: 250, drop_threat: 0, phase_board: 100, pocket_wait: 100, ..d },
+        Weights { phase_board: 0, drop_danger: 0, ..d },
     ]
 }
 
