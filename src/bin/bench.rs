@@ -3,6 +3,10 @@
 //!   bench movegen <file> <reps>                    legal-move generation throughput
 //!   bench search <file> <depth> <threads>          search nodes/sec over positions
 //!   bench detail <file> <depth> <threads>          per-position best move, score, nodes, time
+//!   bench prof <file> <reps>                       cost of legal_moves, evaluate, hash, push
+//!   bench match <openings> <games> <movetime-ms> <workers> <max-plies> <optsA> <optsB>
+//!                                                  play two search option sets against each other
+//! BENCH_OPTS (search, detail) sets search options, e.g. "qsp" or "plain,nott"; see Options::parse.
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -111,8 +115,14 @@ fn main() {
             let (w, d, l) = score.into_inner().unwrap();
             let n = (w + d + l) as f64;
             let p = (w as f64 + 0.5 * d as f64) / n;
-            println!("A {} vs B {}: W {w} D {d} L {l}, score {p:.3}, Elo {:+.0}",
-                args[7], args[8], -400.0 * (1.0 / p - 1.0).log10());
+            // 95% interval from the per-game score variance.
+            let var = (w as f64 * (1.0 - p).powi(2) + d as f64 * (0.5 - p).powi(2) + l as f64 * p.powi(2)) / n;
+            let se = (var / n).sqrt();
+            let elo = |p: f64| -400.0 * (1.0 / p.clamp(1e-3, 1.0 - 1e-3) - 1.0).log10();
+            println!(
+                "A {} vs B {}: W {w} D {d} L {l}, score {p:.3} +/- {:.3}, Elo {:+.0} [{:+.0}, {:+.0}]",
+                args[7], args[8], 1.96 * se, elo(p), elo(p - 1.96 * se), elo(p + 1.96 * se)
+            );
         }
         Some("gen") => {
             let count: usize = args[2].parse().unwrap();
