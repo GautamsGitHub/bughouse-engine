@@ -15,7 +15,22 @@ fn play(g: &Game, uci: &str) -> Game {
 
 #[test]
 fn fixed_order_cycles_seats() {
+    // Default order SYM: A-White, B-White, A-Black, B-Black.
     let g = Game::start();
+    assert_eq!(g.seat_to_move(), (0, Color::White)); // A-White
+    let g = play(&g, "e2e4");
+    assert_eq!(g.seat_to_move(), (1, Color::White)); // B-White
+    let g = play(&g, "e2e4");
+    assert_eq!(g.seat_to_move(), (0, Color::Black)); // A-Black
+    let g = play(&g, "d7d5");
+    assert_eq!(g.seat_to_move(), (1, Color::Black)); // B-Black
+    let g = play(&g, "d7d5");
+    assert_eq!(g.seat_to_move(), (0, Color::White)); // back to A-White
+}
+
+#[test]
+fn cur_order_cycles_seats() {
+    let g = Game::start_with(bughouse_uci::game::SeatOrder::Cur);
     assert_eq!(g.seat_to_move(), (0, Color::White)); // A-White
     let g = play(&g, "e2e4");
     assert_eq!(g.seat_to_move(), (1, Color::White)); // B-White

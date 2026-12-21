@@ -3,7 +3,7 @@
 //! usage: ui [port] [threads] [hash-mb]   (default 8080, 4 threads, 64 MB) then open http://localhost:<port>
 //!
 //! You hold one team (two seats); the engine holds the other. Moves follow the engine's fixed ply
-//! order (`SeatOrder`, default A-White, B-White, B-Black, A-Black; BUGHOUSE_ORDER=sym|mix|cur
+//! order (`SeatOrder`, default SYM: A-White, B-White, A-Black, B-Black; BUGHOUSE_ORDER=sym|mix|cur
 //! selects another). You have unlimited
 //! time. On the engine's turn it searches without a limit and shows each completed depth; it
 //! plays its current best move only when you press "Move now".

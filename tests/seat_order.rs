@@ -35,6 +35,7 @@ fn orders_are_permutations_with_white_first() {
         assert_eq!(SeatOrder::parse(order.name()).unwrap(), order);
     }
     assert_eq!(SeatOrder::default().seats(), &bughouse_uci::game::SEATS);
+    assert_eq!(SeatOrder::default(), SeatOrder::DEFAULT);
 }
 
 #[test]
@@ -82,7 +83,7 @@ fn cur_positions_load_in_every_order() {
     let text = std::fs::read_to_string("openings/balanced1000.txt").unwrap();
     for line in text.lines().take(200) {
         let (a, b) = line.split_once('|').unwrap();
-        let cur = Game::from_fens(a.trim(), b.trim()).unwrap();
+        let cur = Game::from_fens_with(a.trim(), b.trim(), SeatOrder::Cur).unwrap();
         for order in SeatOrder::ALL {
             let both_black = cur.boards.iter().all(|x| x.turn() == Color::Black);
             if order == SeatOrder::Mix && both_black {

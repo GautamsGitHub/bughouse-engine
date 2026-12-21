@@ -2,7 +2,7 @@
 //! quit, d.
 //!
 //! position accepts:
-//!   position startpos [moves m1 m2 ...]              (plain, fixed ply order)
+//!   position startpos [moves m1 m2 ...]              (plain, fixed ply order; option SeatOrder)
 //!   position fen <fenA> | <fenB> [moves m1 m2 ...]  (plain)
 //!   position fen <fenA> | <fenB> moves <A moves> | <B moves>   (pychess per-board form)
 //!

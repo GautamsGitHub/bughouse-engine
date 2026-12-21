@@ -1,4 +1,4 @@
-use bughouse_uci::game::Game;
+use bughouse_uci::game::{Game, SeatOrder};
 use shakmaty::{uci::UciMove, Position};
 
 fn play(g: &Game, uci: &str) -> Game {
@@ -22,7 +22,7 @@ fn play_all(mut g: Game, moves: &[&str]) -> Game {
 
 #[test]
 fn transposed_move_orders_hash_equal() {
-    // Fixed order A-W, B-W, B-B, A-B. Swap the order of knight moves on both boards.
+    // Swap the order of knight moves on both boards (valid in CUR and SYM alike).
     let a = play_all(
         Game::start(),
         &["g1f3", "g1f3", "g8f6", "g8f6", "b1c3", "b1c3", "b8c6", "b8c6"],
@@ -39,12 +39,13 @@ fn transposed_move_orders_hash_equal() {
 #[test]
 fn transposition_with_captures_across_boards() {
     // Both lines trade pawns on board A (handing pawns to board B pockets) in different orders.
+    // The move lists follow the CUR order (A-W, B-W, B-B, A-B).
     let a = play_all(
-        Game::start(),
+        Game::start_with(SeatOrder::Cur),
         &["e2e4", "e2e4", "e7e5", "d7d5", "e4d5", "g1f3", "b8c6", "d8d5"],
     );
     let b = play_all(
-        Game::start(),
+        Game::start_with(SeatOrder::Cur),
         &["e2e4", "g1f3", "e7e5", "d7d5", "e4d5", "e2e4", "b8c6", "d8d5"],
     );
     assert_eq!(

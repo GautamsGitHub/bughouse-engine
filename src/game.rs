@@ -8,21 +8,24 @@ use shakmaty::{
 pub const START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR[] w KQkq - 0 1";
 pub const MATE: i32 = 100_000;
 
-/// The current default ply order (CUR), indexed by phase: (board, colour) of the seat that moves.
-/// A-White, B-White, B-Black, A-Black. Each board still alternates colours, but the boards
-/// do not alternate, so a board's side to move does not identify the phase alone.
-/// Kept for compatibility: code that knows the game's order should use `game.order.seats()`.
-pub const SEATS: [(usize, Color); 4] = SeatOrder::Cur.seats_const();
+/// The default ply order (SYM), indexed by phase: (board, colour) of the seat that moves.
+/// A-White, B-White, A-Black, B-Black: the boards alternate, so every seat is answered by its
+/// opponent two plies later with one move on the other board in between.
+/// Code that knows the game's order should use `game.order.seats()`.
+pub const SEATS: [(usize, Color); 4] = SeatOrder::DEFAULT.seats_const();
 
 /// Fixed cyclic ply order of the four seats. White moves first on each board in every order.
+/// SYM is the default: under CUR team 1 scored about 18% in self-play, under SYM about 48%
+/// (results/seatorder.txt).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum SeatOrder {
-    /// A-White, B-White, B-Black, A-Black. Team 1's seats are answered by their opponent on the
-    /// very next ply; team 2's seats after three plies (two moves on the other board).
-    #[default]
+    /// A-White, B-White, B-Black, A-Black (the old default). Team 1's seats are answered by their
+    /// opponent on the very next ply; team 2's seats after three plies (two moves on the other
+    /// board), which gives team 2 a large advantage.
     Cur,
     /// A-White, B-White, A-Black, B-Black. Every seat is answered by its opponent two plies later,
     /// with exactly one move on the other board in between.
+    #[default]
     Sym,
     /// A-White, A-Black, B-White, B-Black. Each team has one seat answered after one ply and one
     /// after three.
@@ -31,6 +34,7 @@ pub enum SeatOrder {
 
 impl SeatOrder {
     pub const ALL: [SeatOrder; 3] = [SeatOrder::Cur, SeatOrder::Sym, SeatOrder::Mix];
+    pub const DEFAULT: SeatOrder = SeatOrder::Sym;
 
     const fn seats_const(self) -> [(usize, Color); 4] {
         match self {

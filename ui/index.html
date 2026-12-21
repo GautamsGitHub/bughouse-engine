@@ -146,7 +146,7 @@
 const ROLE = { p: "pawn", n: "knight", b: "bishop", r: "rook", q: "queen", k: "king" };
 const POCKET_ORDER = ["p", "n", "b", "r", "q"];
 // Ply order, sent by the server (the engine's seat order); this is only a fallback.
-const SEATS_FALLBACK = [[0, "white"], [1, "white"], [1, "black"], [0, "black"]];
+const SEATS_FALLBACK = [[0, "white"], [1, "white"], [0, "black"], [1, "black"]];
 function seats() { return (S && S.seats) || SEATS_FALLBACK; }
 const teamOf = (b, c) => ((b === 0 && c === "white") || (b === 1 && c === "black")) ? 1 : 2;
 

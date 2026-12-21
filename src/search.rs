@@ -1,8 +1,9 @@
 //! Iterative-deepening team minimax with alpha-beta, a shared transposition table, killer moves,
 //! a history heuristic and capture quiescence.
 //!
-//! Team 1 maximises and team 2 minimises. The fixed ply order puts consecutive plies on
-//! opposite teams, so this is plain minimax over teams rather than negamax. Every score, bound
+//! Team 1 maximises and team 2 minimises. In the default seat order (SYM: A-White, B-White,
+//! A-Black, B-Black) a team often moves twice in a row, so this is plain minimax over teams
+//! rather than negamax: each node maximises or minimises by its own team, never by ply parity. Every score, bound
 //! and window in this file is from team 1's point of view.
 //!
 //! Parallelism is at the root only: threads share one atomic bound and take root moves from a
@@ -78,13 +79,13 @@ pub struct Options {
     pub qevasion: bool,
     /// Report only iterations whose leaves come right after a move by B-White or A-Black, so
     /// the last main-search move is answered by the next seat on its own board (in quiescence).
-    /// Under the fixed order, the other parity leaves A-White's and B-Black's last moves
+    /// Under the CUR order, the other parity leaves A-White's and B-Black's last moves
     /// unanswered for three plies, which biases the search against team 1.
     pub parity: bool,
     /// Stand-pat modes: at a main-search leaf, each board's next seat must get a move (its reply
     /// to the last main-search move on that board) before anyone may stand pat. Until then a seat
     /// passes instead of standing pat; a seat that is not its board's reply only passes (or
-    /// recaptures). Under the fixed order one of the last two main-search moves is always team 1's
+    /// recaptures). Under the CUR order one of the last two main-search moves is always team 1's
     /// and its reply would otherwise sit two or three plies into quiescence.
     pub qreply: bool,
     /// Stand-pat modes: at the first quiescence ply, if not in check, also search non-captures

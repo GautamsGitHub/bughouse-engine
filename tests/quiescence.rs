@@ -1,7 +1,7 @@
 //! Pending-capture tracking, the quiescence pass, and the stand-pat quiescence modes.
 
 use bughouse_uci::eval::evaluate;
-use bughouse_uci::game::Game;
+use bughouse_uci::game::{Game, SeatOrder};
 use bughouse_uci::search::{search_with, Control, Options, TranspositionTable};
 use shakmaty::{uci::UciMove, CastlingMode, Color, Position};
 use std::sync::atomic::AtomicBool;
@@ -17,7 +17,8 @@ fn play(g: &Game, uci: &str) -> Game {
 
 #[test]
 fn capture_pending_tracks_last_move_per_board() {
-    let g = Game::start();
+    // Moves listed in the CUR order (A-W, B-W, B-B, A-B).
+    let g = Game::start_with(SeatOrder::Cur);
     let g = play(&g, "e2e4"); // A-W
     let g = play(&g, "d2d4"); // B-W
     let g = play(&g, "e7e5"); // B-B
@@ -37,7 +38,8 @@ fn capture_pending_tracks_last_move_per_board() {
 
 #[test]
 fn pass_flips_turn_and_keeps_hash_consistent() {
-    let g = play(&Game::start(), "e2e4"); // A-W moved, B-W to move
+    // CUR order: A-W, B-W, B-B, A-B.
+    let g = play(&Game::start_with(SeatOrder::Cur), "e2e4"); // A-W moved, B-W to move
     let p = g.pass().expect("not in check");
     assert_eq!(p.seat_to_move(), (1, Color::Black));
     assert_eq!(p.boards[1].turn(), Color::Black);
@@ -55,7 +57,7 @@ fn pass_flips_turn_and_keeps_hash_consistent() {
 
 #[test]
 fn pass_clears_pending_and_is_refused_in_check() {
-    let g = Game::start();
+    let g = Game::start_with(SeatOrder::Cur);
     let g = play(&g, "e2e4");
     let g = play(&g, "e2e4");
     let g = play(&g, "d7d5");
@@ -104,11 +106,16 @@ fn stand_pat_modes_find_mate_in_one() {
 fn qreply_answers_team1_moves_at_the_horizon() {
     // Same trap as above. At depth 1 and 2 the leaf comes before A-Black has moved, so classic
     // stand-pat never sees exd5; `qreply` makes board A's next seat move before anyone stands pat.
-    let g = Game::from_fens("4k3/8/4p3/3p4/8/8/8/3QK3[] w - - 0 1", START).unwrap();
+    // A CUR blind spot: in SYM A-Black moves at ply 2 and depth 2 sees exd5 in the main search.
+    let g = Game::from_fens_with("4k3/8/4p3/3p4/8/8/8/3QK3[] w - - 0 1", START, SeatOrder::Cur).unwrap();
     for depth in [1, 2] {
         let (mv, _) = best_and_score(&g, depth, "qsp");
         assert_eq!(mv, "d1d5", "depth {depth}: stand-pat is blind to the recapture");
         let (mv, _) = best_and_score(&g, depth, "qreply");
         assert_ne!(mv, "d1d5", "depth {depth}: qreply must see exd5");
     }
+    // SYM: A-Black replies at ply 2, so plain stand-pat at depth 2 already sees exd5.
+    let g = Game::from_fens_with("4k3/8/4p3/3p4/8/8/8/3QK3[] w - - 0 1", START, SeatOrder::Sym).unwrap();
+    let (mv, _) = best_and_score(&g, 2, "qsp");
+    assert_ne!(mv, "d1d5", "SYM depth 2 must see exd5");
 }
