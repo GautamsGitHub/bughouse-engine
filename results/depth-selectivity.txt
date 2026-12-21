@@ -1,0 +1,47 @@
+Depth wave 1, agent S: search selectivity in alphabeta (branch depth1-selectivity, 2026-12-21)
+==============================================================================================
+
+New search options (Options::parse words; on/off):
+  lmrgrade/nolmrgrade    graded LMR: r = 0.75 + ln(depth)*ln(index)/2.25, -1 for killers, -1 for history > 2000,
+                         clamped to depth-2; TT move, captures, promotions and checks never reduced. Needs lmr.
+  lmp/nolmp              late-move pruning: depth 1 from move index 10, depth 2 from index 22, of quiet moves
+                         (drops included) that do not give check, are not killers / TT move, when not in check.
+  checkorder/nocheckorder  quiet checking moves sorted right after the killers.
+  checkext/nocheckext    check extension: the child of a checking move gets depth >= (plies until the checked
+                         seat moves) + 1, so its reply is in the main search; at most 4 plies per line.
+  exact                  Options::exact(): defaults minus lmr, lmrgrade, lmp, checkext. Used by the exactness
+                         tests (tests/search.rs, tests/seat_order.rs) instead of "nolmr".
+A cheap gives_check() (direct attack + discovered through the origin square) is checked against
+push() by a debug_assert; debug bench runs on positions10 (d4) and positions40 (d3) found no mismatch.
+
+Nodes and time to depth, bench detail positions10 1 thread, 16 MB TT (agent T benchmarking concurrently,
+so times are +-10-15%; nodes are exact):
+options                        d5 nodes   time   d6 nodes   time    d7 nodes    time
+default (= master)             1,299,482  1.33s  6,841,554  4.34s  28,207,561  13.27s
+checkorder                     1,228,672  1.29s  7,170,554  4.50s
+lmrgrade                         847,224  0.97s  5,511,689  3.04s
+lmp                              740,232  0.88s  2,232,636  2.07s   8,533,413   5.98s
+checkext                       2,042,797  1.84s 13,438,381 10.38s
+lmrgrade,lmp                     432,537  0.50s  1,468,874  1.27s   4,332,115   3.67s   (3.6x faster at d7)
+lmrgrade,lmp,checkorder          391,616  0.49s  1,390,698  1.27s   4,122,463   3.60s
+lmrgrade,lmp,checkext            951,679  0.99s  4,221,999  4.90s  10,893,354  11.21s
+
+Tactics
+- tests/qchecks.rs (7 shallow cases, SYM and SKEW): all solved by lmrgrade,lmp / +checkorder /
+  +checkorder,checkext (new test selectivity_options_still_solve_all).
+- tests/deep_tactics.rs (new, #[ignore] survey; solutions verified with `exact`, see `reference`):
+  first depth solved, cumulative nodes, time (30 s cap)
+  case                 default            lmrgrade,lmp       +checkorder        +checkext
+  smothered-3 (M3)     d9 16.6M 8.0s      d9 2.87M 1.65s     d10 7.25M 5.2s     d11 17.4M 14.6s
+  backrank-interpose   d9 1.91M 1.21s     d9 1.10M 0.58s     d9 0.98M 0.72s     d9 1.04M 0.66s
+  open-king-drops      d4 32k             d4 33k             d4 33k             d4 33k
+  knight-fork-deep     d4 11.6k           d4 10.1k           d4 10.1k           d4 12.4k
+  pawn-shield-break    d4 41k             d4 35k             d4 35k             d4 35k
+  (exact reference: smothered-3 d9 146.6M 37 s, backrank-interpose d9 20.4M 5.2 s.)
+  checkorder and checkext do not pay: checkext costs ~2.5x nodes and found the mate-in-3 later, not earlier.
+
+Match (bench match openings/balanced1000.txt 120 60 2 300 lmrgrade,lmp default), 60 pairs at 60 ms/move:
+  lmrgrade,lmp vs default: W 83 D 2 L 35, Elo +147 [+85, +220] paired, penta [5, 0, 25, 2, 28], team1 51%.
+
+Default change (separate commit): lmr_grade and lmp on. Old behaviour: "nolmrgrade,nolmp".
+checkorder and checkext stay off.

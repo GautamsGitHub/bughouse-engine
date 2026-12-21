@@ -17,12 +17,14 @@
 //!
 //! There is deliberately no null-move or futility pruning: passing is not free in bughouse (the
 //! partner board keeps moving and pockets fill up), and quiet moves can change material through
-//! drops and handovers.
+//! drops and handovers. Selectivity comes from graded LMR and late-move pruning of quiet
+//! non-checking moves at depth 1-2 (`lmr_grade`, `lmp`).
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
+use shakmaty::variant::Crazyhouse;
 use shakmaty::{Move, MoveList, Position, Role};
 
 use crate::game::{Game, MATE};
@@ -35,6 +37,15 @@ const QS_PLIES: u32 = 8;
 /// Delta pruning margin on top of twice the victim's value.
 const DELTA_MARGIN: i32 = 200;
 const LMR_MIN_INDEX: usize = 4;
+/// `lmr_grade`: reduction = LMR_BASE + ln(depth) * ln(index) / LMR_DIV, rounded down.
+const LMR_BASE: f64 = 0.75;
+const LMR_DIV: f64 = 2.25;
+/// `lmr_grade`: history above this counts as good (one ply less reduction).
+const LMR_GOOD_HISTORY: i32 = 2000;
+/// `lmp`: quiet moves from this index on are pruned, by depth (1 and 2).
+const LMP_COUNT: [usize; 3] = [usize::MAX, 10, 22];
+/// `check_ext`: most plies of check extension on one line.
+const MAX_CHECK_EXT: u32 = 4;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Stopped;
@@ -94,6 +105,19 @@ pub struct Options {
     /// so with `qevasion` the check is answered with full evasions and drop mates are seen. On by
     /// default (results/qchecks.txt).
     pub qchecks: bool,
+    /// LMR (with `lmr` on): the reduction grows with depth and move index (a log-log table),
+    /// one ply less for killers and moves with good history. Off: one flat ply. On by default
+    /// with `lmp` (results/depth-selectivity.txt: 3.6x faster to depth 7, +147 at 60 ms).
+    pub lmr_grade: bool,
+    /// Late-move pruning: at depth 1-2, when not in check, skip quiet moves that do not give
+    /// check (drops included) beyond a move-count threshold. Changes fixed-depth results. On by
+    /// default.
+    pub lmp: bool,
+    /// Order quiet moves that give check (drops included) right after the killers.
+    pub check_order: bool,
+    /// Check extension sized for the seat order: a checking move's child is searched deep enough
+    /// that the checked seat's reply is in the main search. Capped per line.
+    pub check_ext: bool,
 }
 
 /// How quiescence treats the side to move's option of not capturing.
@@ -127,6 +151,10 @@ impl Default for Options {
             parity: false,
             qreply: false,
             qchecks: true,
+            lmr_grade: true,
+            lmp: true,
+            check_order: false,
+            check_ext: false,
         }
     }
 }
@@ -151,7 +179,17 @@ impl Options {
             parity: Options::default().parity,
             qreply: Options::default().qreply,
             qchecks: Options::default().qchecks,
+            lmr_grade: false,
+            lmp: false,
+            check_order: false,
+            check_ext: false,
         }
+    }
+
+    /// Defaults without anything that changes the fixed-depth minimax value (reductions,
+    /// pruning, extensions): what the exactness tests compare with `plain`.
+    pub fn exact() -> Self {
+        Options { lmr: false, lmr_grade: false, lmp: false, check_ext: false, ..Options::default() }
     }
 
     /// Parse a comma-separated list such as "notr,nopvs" or "plain" on top of the defaults.
@@ -161,6 +199,7 @@ impl Options {
             match word {
                 "default" | "all" => o = Options::default(),
                 "plain" => o = Options::plain(),
+                "exact" => o = Options::exact(),
                 "tt" => o.tt = true,
                 "nott" => o.tt = false,
                 "ttcut" => o.tt_cutoffs = true,
@@ -192,6 +231,14 @@ impl Options {
                 "noqreply" => o.qreply = false,
                 "qchecks" => o.qchecks = true,
                 "noqchecks" => o.qchecks = false,
+                "lmrgrade" => o.lmr_grade = true,
+                "nolmrgrade" => o.lmr_grade = false,
+                "lmp" => o.lmp = true,
+                "nolmp" => o.lmp = false,
+                "checkorder" => o.check_order = true,
+                "nocheckorder" => o.check_order = false,
+                "checkext" => o.check_ext = true,
+                "nocheckext" => o.check_ext = false,
                 other => return Err(format!("unknown search option {other}")),
             }
         }
@@ -377,6 +424,9 @@ pub struct Heuristics {
     qkillers: Vec<u16>,
     /// Indexed by phase (seat), piece kind (6 board roles then 6 drop roles) and target square.
     history: Vec<i32>,
+    /// `check_ext`: plies of check extension used on the line to each ply. Written by the parent
+    /// before each child, so it needs no undo (the root's children stay at 0).
+    ext_line: Vec<u32>,
 }
 
 impl Heuristics {
@@ -385,6 +435,7 @@ impl Heuristics {
             killers: vec![[0; 2]; KILLER_PLIES],
             qkillers: vec![0; KILLER_PLIES],
             history: vec![0; 4 * 12 * 64],
+            ext_line: vec![0; KILLER_PLIES + 1],
         }
     }
 
@@ -540,13 +591,53 @@ fn capture_score(m: &Move) -> i32 {
 const SCORE_TT: i32 = 1 << 30;
 const SCORE_CAPTURE: i32 = 1 << 28;
 const SCORE_KILLER: i32 = 1 << 26;
+/// `check_order`: quiet checks sort below the killers and above other quiet moves.
+const SCORE_CHECK: i32 = 1 << 24;
+
+/// Whether `m` (legal for the side to move on `pos`) gives check. Cheap: direct attack from the
+/// target square plus discovered attacks through the origin; castling and en passant are played.
+fn gives_check(pos: &Crazyhouse, m: &Move) -> bool {
+    use shakmaty::{attacks::attacks, Bitboard, Piece};
+    let us = pos.turn();
+    let board = pos.board();
+    let Some(king) = board.king_of(!us) else { return false };
+    match *m {
+        Move::Put { role, to } => {
+            let occ = board.occupied() | Bitboard::from(to);
+            attacks(to, Piece { color: us, role }, occ).contains(king)
+        }
+        Move::Normal { role, from, to, promotion, .. } => {
+            let occ = (board.occupied() ^ Bitboard::from(from)) | Bitboard::from(to);
+            let role = promotion.unwrap_or(role);
+            attacks(to, Piece { color: us, role }, occ).contains(king)
+                || (board.attacks_to(king, us, occ) & !Bitboard::from(from)).any()
+        }
+        _ => {
+            let mut copy = pos.clone();
+            copy.play_unchecked(*m);
+            copy.is_check()
+        }
+    }
+}
+
+/// `lmr_grade`: plies of reduction for a late quiet move (before killer/history adjustments).
+fn graded_reduction(depth: u32, index: usize) -> i32 {
+    (LMR_BASE + (depth as f64).ln() * (index as f64).ln() / LMR_DIV) as i32
+}
+
+/// Plies from `child` until the seat `(board, colour)` is to move (0 if it is).
+fn plies_until(child: &Game, board: usize, color: shakmaty::Color) -> u32 {
+    let seats = child.order.seats();
+    (0..4).find(|k| seats[(child.phase as usize + k) % 4] == (board, color)).unwrap_or(0) as u32
+}
 
 /// Higher sorts first: TT move, captures by victim (then cheaper attacker), queen promotions,
 /// killers, then quiet moves and drops by history. Without history, quiet board moves come before
 /// drops as in the plain order.
-fn order_full(moves: &mut MoveList, tt_move: u16, phase: u8, ply: i32, ctx: &Ctx) {
+fn order_full(moves: &mut MoveList, tt_move: u16, phase: u8, ply: i32, pos: &Crazyhouse, ctx: &Ctx) {
     let killers = if ctx.opts.killers { ctx.heur.killers[ply as usize] } else { [0, 0] };
     let use_history = ctx.opts.history;
+    let check_order = ctx.opts.check_order;
     moves.sort_by_cached_key(|m| {
         let code = encode_move(m);
         let score = if code == tt_move && tt_move != 0 {
@@ -568,7 +659,12 @@ fn order_full(moves: &mut MoveList, tt_move: u16, phase: u8, ply: i32, ctx: &Ctx
                         0
                     };
                     // Tie-break: board moves before drops, as in the plain order.
-                    2 * h + i32::from(!m.is_put())
+                    let quiet = 2 * h + i32::from(!m.is_put());
+                    if check_order && gives_check(pos, m) {
+                        SCORE_CHECK + quiet
+                    } else {
+                        quiet
+                    }
                 }
             }
         };
@@ -620,29 +716,74 @@ fn alphabeta(
         return Ok(ctx.static_eval(game));
     }
     let phase = game.phase;
-    order_full(&mut moves, tt_move, phase, ply, ctx);
+    let (mover_board, mover_color) = game.seat_to_move();
+    let pos = &game.boards[mover_board];
+    order_full(&mut moves, tt_move, phase, ply, pos, ctx);
 
     let (alpha0, beta0) = (alpha, beta);
     let maximise = game.team_to_move() == 1;
-    let mover_board = game.seat_to_move().0;
     let mut best = if maximise { -INF } else { INF };
     let mut best_move: Option<Move> = None;
+    let killers = if ctx.opts.killers { ctx.heur.killers[ply as usize] } else { [0, 0] };
+    let in_check = pos.is_check();
+    let ext_so_far = ctx.heur.ext_line[ply as usize];
     for (i, m) in moves.iter().enumerate() {
-        let child = game.push(*m);
-        // Late move reduction (optional): a late quiet move that does not give check is first
-        // searched one ply shallower with a null window, and searched in full only if it beats
-        // the bound.
-        if ctx.opts.lmr
-            && depth >= 3
-            && i >= LMR_MIN_INDEX
-            && is_quiet(m)
-            && encode_move(m) != tt_move
-            && !child.boards[mover_board].is_check()
+        let code = encode_move(m);
+        let quiet = is_quiet(m) && code != tt_move;
+        let checks = gives_check(pos, m);
+        let killer = code == killers[0] || code == killers[1];
+        // Late-move pruning (optional): near the leaves, skip late quiet moves that do not give
+        // check. Moves before the threshold have been searched, so `best` is already set.
+        if ctx.opts.lmp
+            && (depth as usize) < LMP_COUNT.len()
+            && i >= LMP_COUNT[depth as usize]
+            && quiet
+            && !checks
+            && !killer
+            && !in_check
         {
-            let s = if maximise {
-                alphabeta(&child, depth - 2, alpha, alpha + 1, ply + 1, ctx)?
+            continue;
+        }
+        let child = game.push(*m);
+        debug_assert_eq!(checks, child.boards[mover_board].is_check(), "gives_check {m:?}");
+        // Check extension (optional): search the child deep enough that the checked seat's reply
+        // is in the main search rather than at a stand-pat node, within a per-line budget.
+        let mut ext = 0;
+        if ctx.opts.check_ext && checks {
+            let want = plies_until(&child, mover_board, !mover_color) + 1;
+            if want > depth - 1 {
+                ext = (want - (depth - 1)).min(MAX_CHECK_EXT.saturating_sub(ext_so_far));
+            }
+        }
+        if (ply as usize + 1) < ctx.heur.ext_line.len() {
+            ctx.heur.ext_line[ply as usize + 1] = ext_so_far + ext;
+        }
+        let child_depth = depth - 1 + ext;
+        // Late move reduction (optional): a late quiet move that does not give check is first
+        // searched shallower with a null window, and searched in full only if it beats the
+        // bound. Flat: one ply. Graded (`lmr_grade`): more for later moves at greater depth.
+        let reduction = if ctx.opts.lmr && depth >= 3 && i >= LMR_MIN_INDEX && quiet && !checks {
+            if ctx.opts.lmr_grade {
+                let mut r = graded_reduction(depth, i);
+                if killer {
+                    r -= 1;
+                }
+                if ctx.opts.history && ctx.heur.history[Heuristics::history_index(phase, m)] > LMR_GOOD_HISTORY {
+                    r -= 1;
+                }
+                r.clamp(0, depth as i32 - 2) as u32
             } else {
-                alphabeta(&child, depth - 2, beta - 1, beta, ply + 1, ctx)?
+                1
+            }
+        } else {
+            0
+        };
+        if reduction > 0 {
+            let d = child_depth - reduction;
+            let s = if maximise {
+                alphabeta(&child, d, alpha, alpha + 1, ply + 1, ctx)?
+            } else {
+                alphabeta(&child, d, beta - 1, beta, ply + 1, ctx)?
             };
             let beats = if maximise { s > alpha } else { s < beta };
             if !beats {
@@ -658,22 +799,22 @@ fn alphabeta(
         let score = if ctx.opts.pvs && i > 0 && beta - alpha > 1 {
             // Null window around the bound this side is trying to improve.
             if maximise {
-                let s = alphabeta(&child, depth - 1, alpha, alpha + 1, ply + 1, ctx)?;
+                let s = alphabeta(&child, child_depth, alpha, alpha + 1, ply + 1, ctx)?;
                 if s > alpha && s < beta {
-                    alphabeta(&child, depth - 1, alpha, beta, ply + 1, ctx)?
+                    alphabeta(&child, child_depth, alpha, beta, ply + 1, ctx)?
                 } else {
                     s
                 }
             } else {
-                let s = alphabeta(&child, depth - 1, beta - 1, beta, ply + 1, ctx)?;
+                let s = alphabeta(&child, child_depth, beta - 1, beta, ply + 1, ctx)?;
                 if s < beta && s > alpha {
-                    alphabeta(&child, depth - 1, alpha, beta, ply + 1, ctx)?
+                    alphabeta(&child, child_depth, alpha, beta, ply + 1, ctx)?
                 } else {
                     s
                 }
             }
         } else {
-            alphabeta(&child, depth - 1, alpha, beta, ply + 1, ctx)?
+            alphabeta(&child, child_depth, alpha, beta, ply + 1, ctx)?
         };
         let improved = if maximise { score > best } else { score < best };
         if improved {
