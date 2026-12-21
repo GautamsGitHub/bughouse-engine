@@ -262,6 +262,9 @@ impl Game {
             // This skips a full move generation on most plies.
             return None;
         }
+        if !board.is_check() && has_quick_legal_move(board) {
+            return None;
+        }
         if !board.legal_moves().is_empty() {
             return None;
         }
@@ -283,6 +286,42 @@ fn has_legal_drop(board: &Crazyhouse) -> bool {
     let pieces = mine.knight + mine.bishop + mine.rook + mine.queen;
     (pieces > 0 && empty.any())
         || (mine.pawn > 0 && (empty & !shakmaty::Bitboard::BACKRANKS).any())
+}
+
+/// True if the side to move, not in check, has a legal king step, knight move or single pawn push.
+/// False means "not found here", not "no legal move". Cheap stand-in for a full move generation.
+fn has_quick_legal_move(board: &Crazyhouse) -> bool {
+    use shakmaty::attacks;
+    let turn = board.turn();
+    let b = board.board();
+    let Some(king) = b.king_of(turn) else { return false };
+    let us = b.by_color(turn);
+    let occ = b.occupied();
+    // King steps to squares the enemy does not attack once the king has left its square.
+    for to in attacks::king_attacks(king) & !us {
+        if b.attacks_to(to, !turn, occ ^ king).is_empty() {
+            return true;
+        }
+    }
+    // A piece is not pinned if the king stays safe with it removed. Out of check, any move of an
+    // unpinned knight, or push of an unpinned pawn, then keeps the king safe.
+    let unpinned = |sq: shakmaty::Square| b.attacks_to(king, !turn, occ ^ sq).is_empty();
+    for sq in b.knights() & us {
+        if (attacks::knight_attacks(sq) & !us).any() && unpinned(sq) {
+            return true;
+        }
+    }
+    let pawns = b.pawns() & us;
+    let pushable = match turn {
+        Color::White => pawns & !occ.shift(-8),
+        Color::Black => pawns & !occ.shift(8),
+    };
+    for sq in pushable {
+        if unpinned(sq) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Piece handed to the partner, or None if the move captures nothing. The captured piece keeps its
