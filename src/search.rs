@@ -74,7 +74,7 @@ pub struct Options {
     pub qlite: bool,
     /// Stand-pat modes: skip captures that lose material to the first recapture.
     pub qsee: bool,
-    /// Stand-pat modes: search all evasions when in check instead of standing pat.
+    /// Stand-pat modes: search all evasions when in check instead of standing pat. On by default.
     pub qevasion: bool,
     /// Report only iterations whose leaves come right after a move by B-White or A-Black, so
     /// the last main-search move is answered by the next seat on its own board (in quiescence).
@@ -87,6 +87,12 @@ pub struct Options {
     /// recaptures). Under the fixed order one of the last two main-search moves is always team 1's
     /// and its reply would otherwise sit two or three plies into quiescence.
     pub qreply: bool,
+    /// Stand-pat modes: at the first quiescence ply, if not in check, also search non-captures
+    /// on the mover's board that give check (drops included) and do not hang the piece on an
+    /// undefended square. The other board's seats then pass until the checked seat has replied,
+    /// so with `qevasion` the check is answered with full evasions and drop mates are seen. On by
+    /// default (results/qchecks.txt).
+    pub qchecks: bool,
 }
 
 /// How quiescence treats the side to move's option of not capturing.
@@ -116,9 +122,10 @@ impl Default for Options {
             delta: true,
             qlite: false,
             qsee: false,
-            qevasion: false,
+            qevasion: true,
             parity: false,
             qreply: false,
+            qchecks: true,
         }
     }
 }
@@ -142,6 +149,7 @@ impl Options {
             qevasion: Options::default().qevasion,
             parity: Options::default().parity,
             qreply: Options::default().qreply,
+            qchecks: Options::default().qchecks,
         }
     }
 
@@ -181,6 +189,8 @@ impl Options {
                 "noparity" => o.parity = false,
                 "qreply" => o.qreply = true,
                 "noqreply" => o.qreply = false,
+                "qchecks" => o.qchecks = true,
+                "noqchecks" => o.qchecks = false,
                 other => return Err(format!("unknown search option {other}")),
             }
         }
@@ -792,10 +802,15 @@ fn quiescence_sp(
         // quiescence sees mates.
         let mut moves = game.legal_moves();
         order(&mut moves);
+        // `qchecks`: this seat answers a quiescence check given at qply 0 (it moves at qply 1 or 3,
+        // depending on the seat order). Mark the board again so the other board passes once more and the checker gets a follow-up
+        // capture, e.g. the piece a forking drop attacks.
+        let evasion_pending =
+            if ctx.opts.qchecks && is_reply && qply <= 3 { child_pending | (1 << idx) } else { child_pending };
         let mut best = if maximise { -INF } else { INF };
         for m in moves {
             let child = game.push(m);
-            let score = quiescence_sp(&child, alpha, beta, ply + 1, qply + 1, child_pending, ctx)?;
+            let score = quiescence_sp(&child, alpha, beta, ply + 1, qply + 1, evasion_pending, ctx)?;
             if maximise {
                 best = best.max(score);
                 alpha = alpha.max(best);
@@ -819,7 +834,9 @@ fn quiescence_sp(
         // score is still a bound.
         let other = 1 - idx;
         let responder = crate::game::team_of(other, game.boards[other].turn());
-        if responder == game.team_to_move() {
+        // Not if that seat is in check and `qevasion` makes it answer instead of standing pat.
+        let forced = ctx.opts.qevasion && game.boards[other].is_check();
+        if responder == game.team_to_move() && !forced {
             let s = ctx.static_eval(game);
             if (maximise && s >= beta) || (!maximise && s <= alpha) {
                 return Ok(s);
@@ -898,6 +915,84 @@ fn quiescence_sp(
             if ctx.opts.killers {
                 ctx.heur.qkillers[ply as usize] = encode_move(&m);
             }
+            return Ok(best);
+        }
+    }
+    if ctx.opts.qchecks && qply == 0 && !game.boards[idx].is_check() {
+        best = quiet_checks(game, best, alpha, beta, ply, qply, child_pending, ctx)?;
+    }
+    Ok(best)
+}
+
+/// `qchecks`: the non-captures on the mover's board that give check, searched after the captures
+/// at the first quiescence ply. A check onto a square the opponent attacks and the mover does not
+/// defend is skipped unless it mates. The checked seat's board is marked pending, so the seats on
+/// the other board pass until it has replied (with `qevasion`, by any evasion).
+#[allow(clippy::too_many_arguments)]
+fn quiet_checks(
+    game: &Game,
+    mut best: i32,
+    mut alpha: i32,
+    mut beta: i32,
+    ply: i32,
+    qply: u32,
+    child_pending: u8,
+    ctx: &mut Ctx,
+) -> Result<i32, Stopped> {
+    let maximise = game.team_to_move() == 1;
+    let (idx, _) = game.seat_to_move();
+    let mut checks: Vec<(Game, bool)> = Vec::new();
+    let pos = &game.boards[idx];
+    let us = pos.turn();
+    let Some(king) = pos.board().king_of(!us) else { return Ok(best) };
+    for m in game.legal_moves() {
+        if is_capture(&m) {
+            continue;
+        }
+        // Cheap filter before the full push: a drop checks only by its own attack; a board move
+        // is played on a copy of this board alone.
+        let checks_king = match m {
+            Move::Put { role, to } => {
+                let occ = pos.board().occupied() | shakmaty::Bitboard::from(to);
+                shakmaty::attacks::attacks(to, shakmaty::Piece { color: us, role }, occ).contains(king)
+            }
+            _ => {
+                let mut copy = pos.clone();
+                copy.play_unchecked(m);
+                copy.is_check()
+            }
+        };
+        if !checks_king {
+            continue;
+        }
+        let child = game.push(m);
+        let mates = child.result.is_some();
+        if !mates {
+            let b = &child.boards[idx];
+            if !b.is_check() {
+                continue;
+            }
+            let to = m.to();
+            let occ = b.board().occupied();
+            let them = b.turn();
+            if b.board().attacks_to(to, them, occ).any() && !b.board().attacks_to(to, !them, occ).any() {
+                continue;
+            }
+        }
+        checks.push((child, mates));
+    }
+    // Mates first.
+    checks.sort_by_key(|(_, mates)| !*mates);
+    for (child, _) in checks {
+        let score = quiescence_sp(&child, alpha, beta, ply + 1, qply + 1, child_pending | (1 << idx), ctx)?;
+        if maximise {
+            best = best.max(score);
+            alpha = alpha.max(best);
+        } else {
+            best = best.min(score);
+            beta = beta.min(best);
+        }
+        if alpha >= beta {
             break;
         }
     }

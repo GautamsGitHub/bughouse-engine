@@ -1,0 +1,57 @@
+qchecks: quiet checks (drops included) at the first quiescence ply, and qevasion on by default
+==============================================================================================
+
+Change (src/search.rs)
+- New Options field `qchecks` (parse words "qchecks" / "noqchecks").
+  At qply 0 in quiescence_sp, if not in check, after the captures: search non-captures on the
+  mover's board that give check. Drops are pre-filtered by their own attack on the king, board
+  moves by playing them on a copy of the one board; only checking moves get a full Game::push.
+  A check onto a square the opponent attacks and the mover does not defend is skipped unless it
+  mates. Mates are searched first.
+- The check's board is marked in `pending` (the qreply mechanism), so the seats on the other board
+  pass until the checked seat has moved. With qevasion that seat answers with all evasions.
+- After such an evasion (is_reply and qply <= 3) the board is marked again, so the checker gets
+  one follow-up move (a capture) before anyone stands pat: this is what lets a forking drop
+  check win the forked piece. Without it the fixed seat order makes the other board stand pat.
+- Fix in the must_pass same-team shortcut: with qevasion, if the responder on the other board is
+  in check it cannot stand pat, so the static score is not a bound there. (Only affects qevasion.)
+- Defaults: qevasion = true, qchecks = true. Options::plain() inherits both (it keeps the default
+  quiescence).
+
+Tactics (tests/qchecks.rs, 7 constructed positions; depth 3 for defences, 4 for attacks)
+  cargo test --release --test qchecks -- --ignored --nocapture      (survey table)
+  case                     old default  qevasion  qchecks  qchecks+qevasion
+  backrank-defence (R@d1#)      -           -         +          +
+  queen-drop-defence (Q@h1#)    -           -         +          +
+  knight-drop-defence (N@f2#)   -           -         +          +
+  fork-defence (N@e2+ K,Q)      -           -         -          +
+  smothered-attack (Q@g8+..N@f7#) -         -         +          +
+  rook-drop-attack (N@g6+..R@h3#) -         -         +          +
+  rook-drop-attack-black        -           -         +          +
+  solved                        0/7        0/7       6/7        7/7
+  Depth-8 old-default reference agrees with the solving moves.
+
+Node cost (bench detail ../bench/positions10.txt <d> 1, BENCH_OPTS=...)
+  opts                 d4 nodes   d4 s    d5 nodes   d5 s
+  noqchecks,noqevasion  129393   0.31     387906   0.50   (old default)
+  qevasion only         131741   0.30     420435   0.57
+  qchecks only          135463   0.33     398999   0.60
+  qchecks,qevasion      298959   0.66     615405   0.92
+  (first qchecks version without the pre-filter: qchecks-only d5 took 0.81 s, same nodes)
+
+Matches (100 ms/move, 5 workers, 120 games = 60 pairs, balanced1000; "default" = old default)
+  bench match openings/balanced1000.txt 120 100 5 300 qchecks,qevasion default
+    W 67 L 53; paired 60 pairs, penta [6,0,41,0,13], Elo +41 [-8, +91]
+    log: results/qchecks-qevasion-vs-default.log
+  bench match openings/balanced1000.txt 120 100 5 300 qchecks default
+    W 67 L 53; paired 60 pairs, penta [10,0,33,0,17], Elo +41 [-18, +101]
+    log: results/qchecks-vs-default.log
+  (An earlier run of the first, slower version was stopped at game ~30 and discarded.)
+
+Conclusion
+- qchecks+qevasion solves all 7 drop tactics (old default 0/7) and the match point estimate is
+  +41 with nothing alarming, despite ~2x nodes at fixed depth. Both are now on by default.
+- qchecks alone is nearly free (+3-5% nodes) and also +41, but misses non-mating check tactics
+  (the fork) because the checked side stands pat.
+- The matches cannot separate qchecks from qchecks+qevasion; the tactic set is the reason to
+  prefer the pair.
