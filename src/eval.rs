@@ -63,8 +63,12 @@ impl Weights {
         drop_threat: 100,
         drop_danger: 0,
         phase_board: 0,
+        // Off: 112% pocket premium with pocket pawns at 100% scored -23 +/- 42 (60 pairs, depth 3).
         pocket_bonus: 100,
+        // Off: +53 +/- 46 on openings 1-60 but -29 +/- 55 on fresh openings 501-560 (pooled about
+        // +12) at depth 3 with stand-pat. See results/eval-quickwins.txt.
         safe_checks: 0,
+        // Off: with safe_checks it scored +41 +/- 40, no better than safe_checks alone.
         boxed_king: 0,
         values: VALUES,
     };
@@ -589,7 +593,7 @@ mod tests {
 
     fn danger_part(fen_a: &str, w: Weights) -> i32 {
         let g = Game::from_fens(fen_a, START_FEN).unwrap();
-        evaluate_with(&g, &w) - evaluate_with(&g, &Weights::DEFAULT)
+        evaluate_with(&g, &w) - evaluate_with(&g, &Weights { safe_checks: 0, boxed_king: 0, ..Weights::DEFAULT })
     }
 
     #[test]
@@ -618,7 +622,7 @@ mod tests {
 
     #[test]
     fn boxed_king() {
-        let bx = Weights { boxed_king: 100, ..Weights::DEFAULT };
+        let bx = Weights { safe_checks: 0, boxed_king: 100, ..Weights::DEFAULT };
         // King h1 behind g2 h2, g1 covered by the a7 bishop, black rook in hand: Rg1 is a safe
         // drop check and the king has no flight square.
         let boxed = danger_part("4k3/b7/8/8/8/8/6PP/7K[r] w - - 0 1", bx);

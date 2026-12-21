@@ -41,7 +41,7 @@ fn main() {
     println!("{} positions", games.len());
 
     // Terms added after the reference copy stay at their neutral values.
-    let d = Weights { drop_danger: 0, phase_board: 0, ..Weights::DEFAULT };
+    let d = Weights { drop_danger: 0, phase_board: 0, safe_checks: 0, boxed_king: 0, pocket_bonus: 100, ..Weights::DEFAULT };
     let sets = [
         d,
         Weights::OFF,
@@ -61,6 +61,7 @@ fn main() {
     let new = time("new", &games, rounds, &|g| evaluate_with(g, &d));
     let old = time("reference", &games, rounds, &|g| eval_reference::reference_evaluate_with(g, &d));
     println!("speed-up {:.2}x", old / new);
-    let sc = Weights { safe_checks: 100, boxed_king: 100, ..d };
-    time("safe_checks", &games, rounds, &|g| evaluate_with(g, &sc));
+    time("default", &games, rounds, &|g| evaluate_with(g, &Weights::DEFAULT));
+    let bx = Weights { boxed_king: 100, ..Weights::DEFAULT };
+    time("+boxed_king", &games, rounds, &|g| evaluate_with(g, &bx));
 }
