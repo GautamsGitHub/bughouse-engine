@@ -2,8 +2,9 @@
 //!
 //! - Colour-mirroring both boards turns team 1's pieces into team 2's: the score negates.
 //! - Swapping the boards also turns team 1 into team 2: the score negates.
-//! - Doing both maps every seat to its team-mate's seat two plies later in the fixed order, so with
+//! - Doing both maps every seat to its team-mate's seat two plies later in the CUR order, so with
 //!   the phase shifted by two the score is unchanged, including pocket waiting discounts.
+//! - In any order, a team-swapping map that rotates the order is checked with waiting discounts.
 
 use bughouse_uci::eval::{evaluate_material, evaluate_with, Weights};
 use bughouse_uci::game::Game;
@@ -79,9 +80,44 @@ fn board_swap_negates_score() {
 #[test]
 fn board_swap_plus_mirror_keeps_score() {
     for g in games() {
-        let s = Game::from_parts([mirror(&g.boards[1]), mirror(&g.boards[0])], (g.phase + 2) % 4, None);
+        // CUR: A-White, B-White, B-Black, A-Black. The map sends each seat two plies on.
+        let cur = bughouse_uci::game::SeatOrder::Cur;
+        let g = Game::from_parts_with(g.boards.clone(), g.phase, g.result, cur);
+        let s = Game::from_parts_with([mirror(&g.boards[1]), mirror(&g.boards[0])], (g.phase + 2) % 4, None, cur);
         for w in weight_sets() {
             assert_eq!(evaluate_with(&g, &w), evaluate_with(&s, &w), "{w:?}");
+        }
+    }
+}
+
+/// In every order, a seat map that swaps the teams and turns the order into a rotation of itself
+/// (by k phases) negates the score including waiting discounts, with the phase shifted by k.
+#[test]
+fn team_symmetry_in_every_order() {
+    use bughouse_uci::game::{team_of, SeatOrder};
+    use shakmaty::Color;
+    type Map = fn(usize, Color) -> (usize, Color);
+    let maps: [(Map, bool, bool); 3] = [
+        (|b, c| (b, !c), false, true),     // colour mirror: teams swap
+        (|b, c| (1 - b, c), true, false),  // board swap: teams swap
+        (|b, c| (1 - b, !c), true, true),  // both: teams kept
+    ];
+    for order in SeatOrder::ALL {
+        let seats = order.seats();
+        for (map, swap, mir) in maps {
+            let mapped: Vec<(usize, Color)> = seats.iter().map(|&(b, c)| map(b, c)).collect();
+            let Some(k) = (0..4).find(|&k| (0..4).all(|i| seats[(i + k) % 4] == mapped[i])) else { continue };
+            let negate = team_of(mapped[0].0, mapped[0].1) != team_of(seats[0].0, seats[0].1);
+            for g in games() {
+                let g = Game::from_parts_with(g.boards.clone(), g.phase, None, order);
+                let f = |x: &shakmaty::variant::Crazyhouse| if mir { mirror(x) } else { x.clone() };
+                let boards = if swap { [f(&g.boards[1]), f(&g.boards[0])] } else { [f(&g.boards[0]), f(&g.boards[1])] };
+                let s = Game::from_parts_with(boards, ((g.phase as usize + k) % 4) as u8, None, order);
+                for w in weight_sets() {
+                    let (x, y) = (evaluate_with(&g, &w), evaluate_with(&s, &w));
+                    assert_eq!(x, if negate { -y } else { y }, "{order:?} k {k} {w:?}");
+                }
+            }
         }
     }
 }

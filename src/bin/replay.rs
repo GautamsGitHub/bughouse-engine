@@ -35,7 +35,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let text = std::fs::read_to_string(&args[1]).expect("file");
     let stop = args.get(2).cloned();
-    let mut game = Game::start();
+    // bpgn letters follow A, B, b, a: the CUR order.
+    let mut game = Game::start_with(bughouse_uci::game::SeatOrder::Cur);
     let tokens: Vec<&str> = text
         .lines()
         .filter(|l| !l.starts_with('['))

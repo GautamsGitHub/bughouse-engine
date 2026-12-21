@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use shakmaty::{fen::Fen, uci::UciMove, CastlingMode, EnPassantMode, Move};
 
-use crate::game::{Game, MATE, START_FEN};
+use crate::game::{Game, SeatOrder, MATE, START_FEN};
 use crate::eval::evaluate;
 use crate::search::{search_with, Control, Options, TranspositionTable, DEFAULT_HASH_MB};
 
@@ -27,6 +27,8 @@ pub const DEFAULT_DEPTH: u32 = 3;
 
 pub struct Engine {
     game: Game,
+    /// Fixed ply order for new games and positions (the SeatOrder option).
+    order: SeatOrder,
     threads: usize,
     hash_mb: usize,
     /// Search features, from the SearchOptions string option (see `Options::parse`).
@@ -51,6 +53,7 @@ impl Engine {
     pub fn new() -> Engine {
         Engine {
             game: Game::start(),
+            order: SeatOrder::default(),
             threads: 1,
             hash_mb: DEFAULT_HASH_MB,
             opts: Options::default(),
@@ -83,7 +86,9 @@ impl Engine {
                     out,
                     "option name Threads type spin default 1 min 1 max 64\n\
                      option name Hash type spin default {DEFAULT_HASH_MB} min 1 max 4096\n\
-                     option name SearchOptions type string default default\nuciok"
+                     option name SearchOptions type string default default\n\
+                     option name SeatOrder type combo default {} var cur var sym var mix\nuciok",
+                    SeatOrder::default().name()
                 );
             }
             "isready" => {
@@ -91,7 +96,7 @@ impl Engine {
             }
             "ucinewgame" => {
                 self.stop_worker();
-                self.game = Game::start();
+                self.game = Game::start_with(self.order);
                 self.tt.clear();
             }
             "setoption" => {
@@ -141,6 +146,20 @@ impl Engine {
                 return;
             }
         }
+        if lower.starts_with("name seatorder") {
+            let v = lower.split_once("value").map_or("", |(_, v)| v.trim());
+            match SeatOrder::parse(v) {
+                Ok(o) => {
+                    self.order = o;
+                    self.game = Game::start_with(o);
+                    self.tt.clear();
+                }
+                Err(e) => {
+                    let _ = writeln!(out, "info string {e}");
+                }
+            }
+            return;
+        }
         if lower.starts_with("name searchoptions") {
             let v = lower.split_once("value").map_or("", |(_, v)| v.trim());
             match Options::parse(v) {
@@ -175,7 +194,7 @@ impl Engine {
             let _ = writeln!(out, "info string position needs two FENs separated by |");
             return;
         }
-        let game = match Game::from_fens(parts[0], parts[1]) {
+        let game = match Game::from_fens_with(parts[0], parts[1], self.order) {
             Ok(g) => g,
             Err(e) => {
                 let _ = writeln!(out, "info string {e}");

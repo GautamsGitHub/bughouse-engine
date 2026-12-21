@@ -27,7 +27,7 @@ fn seat_letter(board: usize, colour: Color) -> char {
 }
 
 fn play_game(candidate_team: u8, movetime: Duration, max_plies: usize) -> (Vec<String>, Option<i32>) {
-    let mut game = Game::start();
+    let mut game = Game::start_with(bughouse_uci::game::SeatOrder::from_env());
     let mut tokens = Vec::new();
     let mut plies = 0;
     while game.result.is_none() && plies < max_plies {

@@ -6,7 +6,7 @@
 use shakmaty::{attacks, variant::Crazyhouse, Bitboard, Color, Piece, Position, Role, Square};
 
 use bughouse_uci::eval::Weights;
-use bughouse_uci::game::{Game, SEATS};
+use bughouse_uci::game::Game;
 
 type Score = (i32, i32); // (middlegame, endgame)
 
@@ -247,7 +247,7 @@ pub fn reference_evaluate_with(game: &Game, w: &Weights) -> i32 {
     let [a, b] = &game.boards;
     let phase_now = game.phase as i32;
     let wait = |board: usize, color: Color| {
-        let idx = SEATS.iter().position(|&s| s == (board, color)).unwrap() as i32;
+        let idx = game.order.seats().iter().position(|&s| s == (board, color)).unwrap() as i32;
         let pct = WAIT_PERCENT[((idx - phase_now).rem_euclid(4)) as usize];
         // Scale the discount, not the percent: weight 0 means no discount.
         100 - scale(100 - pct, w.pocket_wait)

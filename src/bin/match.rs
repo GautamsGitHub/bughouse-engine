@@ -73,7 +73,7 @@ fn main() {
         .map(|l| {
             let l = l.unwrap();
             let (a, b) = l.split_once('|').expect("fenA | fenB");
-            Game::from_fens(a.trim(), b.trim()).expect("opening FEN")
+            Game::from_fens_with(a.trim(), b.trim(), bughouse_uci::game::SeatOrder::from_env()).expect("opening FEN")
         })
         .collect();
     assert!(!openings.is_empty(), "no openings");

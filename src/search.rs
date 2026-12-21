@@ -802,8 +802,8 @@ fn quiescence_sp(
         // quiescence sees mates.
         let mut moves = game.legal_moves();
         order(&mut moves);
-        // `qchecks`: this seat answers a quiescence check given at qply 0 (it moves at qply 1 or 3,
-        // depending on the seat order). Mark the board again so the other board passes once more and the checker gets a follow-up
+        // `qchecks`: this seat answers a quiescence check given at qply 0 (it moves at qply 1, 2
+        // or 3, depending on the seat order and passes). Mark the board again so the other board passes once more and the checker gets a follow-up
         // capture, e.g. the piece a forking drop attacks.
         let evasion_pending =
             if ctx.opts.qchecks && is_reply && qply <= 3 { child_pending | (1 << idx) } else { child_pending };
@@ -885,6 +885,9 @@ fn quiescence_sp(
         }
     }
     let prune_losing = ctx.opts.qsee && !game.boards[idx].is_check();
+    // Delta pruning bounds the gain by this one capture, which holds only if the opponent moves
+    // next. If the partner moves next (SYM, MIX), it may add its own capture: no delta pruning.
+    let static_eval = if game.next_team() == game.team_to_move() { None } else { static_eval };
     for m in captures {
         if prune_losing && obviously_losing(&game.boards[idx], &m) {
             continue;
@@ -1212,7 +1215,13 @@ pub fn search_with(
                 let mate = r.score.abs() >= MATE - MAX_PLY;
                 // With `parity`, an iteration whose last ply leaves the reply on the same board
                 // outside quiescence only orders moves for the next one.
-                let leaf_ok = !opts.parity || (u32::from(game.phase) + depth) % 2 == 0;
+                // The last main-search move is at phase + depth - 1; its board's reply is next if
+                // the following seat is on the same board. Orders with no such pair (SYM) accept
+                // every depth.
+                let seats = game.order.seats();
+                let same_board = |p: u32| seats[(p % 4) as usize].0 == seats[((p + 3) % 4) as usize].0;
+                let any_same = (0..4).any(same_board);
+                let leaf_ok = !opts.parity || !any_same || same_board(u32::from(game.phase) + depth);
                 if leaf_ok || mate || best.best.is_none() {
                     best = SearchResult {
                         best: r.best,
