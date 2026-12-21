@@ -27,7 +27,7 @@ fn games() -> Vec<Game> {
         let g = Game::from_fens(a.trim(), b.trim()).unwrap();
         // Every phase, so the waiting discount is exercised for every seat.
         for phase in 0..4 {
-            out.push(Game { phase, ..g.clone() });
+            out.push(Game::from_parts(g.boards.clone(), phase, g.result));
         }
     }
     assert!(out.len() >= 40);
@@ -48,7 +48,7 @@ fn weight_sets() -> Vec<Weights> {
 #[test]
 fn colour_mirror_negates_score() {
     for g in games() {
-        let m = Game { boards: [mirror(&g.boards[0]), mirror(&g.boards[1])], ..g.clone() };
+        let m = Game::from_parts([mirror(&g.boards[0]), mirror(&g.boards[1])], g.phase, g.result);
         for w in weight_sets() {
             // The fixed order is not colour-symmetric, so waiting discounts differ: switch them off.
             let w = Weights { pocket_wait: 0, ..w };
@@ -61,7 +61,7 @@ fn colour_mirror_negates_score() {
 #[test]
 fn board_swap_negates_score() {
     for g in games() {
-        let s = Game { boards: [g.boards[1].clone(), g.boards[0].clone()], ..g.clone() };
+        let s = Game::from_parts([g.boards[1].clone(), g.boards[0].clone()], g.phase, g.result);
         for w in weight_sets() {
             let w = Weights { pocket_wait: 0, ..w };
             assert_eq!(evaluate_with(&g, &w), -evaluate_with(&s, &w), "{w:?}");
@@ -73,11 +73,7 @@ fn board_swap_negates_score() {
 #[test]
 fn board_swap_plus_mirror_keeps_score() {
     for g in games() {
-        let s = Game {
-            boards: [mirror(&g.boards[1]), mirror(&g.boards[0])],
-            phase: (g.phase + 2) % 4,
-            result: None,
-        };
+        let s = Game::from_parts([mirror(&g.boards[1]), mirror(&g.boards[0])], (g.phase + 2) % 4, None);
         for w in weight_sets() {
             assert_eq!(evaluate_with(&g, &w), evaluate_with(&s, &w), "{w:?}");
         }
@@ -88,7 +84,7 @@ fn board_swap_plus_mirror_keeps_score() {
 fn start_position_is_level() {
     let g = Game::start();
     for phase in 0..4 {
-        let g = Game { phase, ..g.clone() };
+        let g = Game::from_parts(g.boards.clone(), phase, g.result);
         assert_eq!(evaluate_with(&g, &Weights::DEFAULT), 0);
     }
 }

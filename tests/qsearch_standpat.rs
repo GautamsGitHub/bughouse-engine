@@ -20,14 +20,14 @@ fn board(fen: &str) -> Crazyhouse {
 #[test]
 #[ignore = "search.rs quiescence has no stand-pat"]
 fn quiescence_does_not_force_losing_captures() {
-    let game = Game {
-        boards: [
+    let game = Game::from_parts(
+        [
             board(START_FEN),
             board("rnbqkbnr/ppp2ppp/3p4/4p2Q/4P3/8/PPPP1PPP/RNB1KBNR[] w KQkq - 0 1"),
         ],
-        phase: 0,
-        result: None,
-    };
+        0,
+        None,
+    );
     assert_eq!(evaluate_material(&game), 0);
     let stop = AtomicBool::new(false);
     let control = Control { stop: &stop, deadline: None, eval: &evaluate_material };
