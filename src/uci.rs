@@ -19,7 +19,7 @@ use shakmaty::{fen::Fen, uci::UciMove, CastlingMode, EnPassantMode, Move};
 
 use crate::game::{Game, MATE, START_FEN};
 use crate::eval::evaluate;
-use crate::search::{search, Control};
+use crate::search::{search_with, Control, Options, TranspositionTable, DEFAULT_HASH_MB};
 
 pub const ENGINE_NAME: &str = "bughouse-uci 0.2";
 pub const ENGINE_AUTHOR: &str = "bughouse-uci contributors";
@@ -28,6 +28,9 @@ pub const DEFAULT_DEPTH: u32 = 3;
 pub struct Engine {
     game: Game,
     threads: usize,
+    hash_mb: usize,
+    /// Kept across `go` commands of one game; cleared on ucinewgame.
+    tt: Arc<TranspositionTable>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
 }
@@ -47,6 +50,8 @@ impl Engine {
         Engine {
             game: Game::start(),
             threads: 1,
+            hash_mb: DEFAULT_HASH_MB,
+            tt: Arc::new(TranspositionTable::new(DEFAULT_HASH_MB)),
             stop: Arc::new(AtomicBool::new(false)),
             worker: None,
         }
@@ -73,7 +78,8 @@ impl Engine {
                 let _ = writeln!(out, "id name {ENGINE_NAME}\nid author {ENGINE_AUTHOR}");
                 let _ = writeln!(
                     out,
-                    "option name Threads type spin default 1 min 1 max 64\nuciok"
+                    "option name Threads type spin default 1 min 1 max 64\n\
+                     option name Hash type spin default {DEFAULT_HASH_MB} min 1 max 4096\nuciok"
                 );
             }
             "isready" => {
@@ -82,6 +88,7 @@ impl Engine {
             "ucinewgame" => {
                 self.stop_worker();
                 self.game = Game::start();
+                self.tt.clear();
             }
             "setoption" => {
                 self.stop_worker();
@@ -120,6 +127,13 @@ impl Engine {
         if let (Some(_), Some(v)) = (lower.strip_prefix("name threads"), lower.split("value ").nth(1)) {
             if let Ok(n) = v.trim().parse::<usize>() {
                 self.threads = n.clamp(1, 64);
+                return;
+            }
+        }
+        if let (Some(_), Some(v)) = (lower.strip_prefix("name hash"), lower.split("value ").nth(1)) {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                self.hash_mb = n.clamp(1, 4096);
+                self.tt = Arc::new(TranspositionTable::new(self.hash_mb));
                 return;
             }
         }
@@ -193,19 +207,25 @@ impl Engine {
         let game = self.game.clone();
         let threads = self.threads;
         let stop = Arc::clone(&self.stop);
-        let deadline = movetime.map(|d| Instant::now() + d);
+        let tt = Arc::clone(&self.tt);
+        let started = Instant::now();
+        let deadline = movetime.map(|d| started + d);
         // Info lines are written by the worker through a channel of strings so stdout stays ordered.
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         let handle = std::thread::spawn(move || {
             let control = Control { stop: &stop, deadline, eval: &evaluate };
             let mut last: Option<Move> = None;
-            let res = search(&game, depth, threads, &control, |r| {
+            let res = search_with(&game, depth, threads, &control, Options::default(), &tt, |r| {
                 let kind = score_text(r.score, game.team_to_move());
+                let ms = started.elapsed().as_millis().max(1);
                 let _ = tx.send(format!(
-                    "info depth {} score {} nodes {} pv {}",
+                    "info depth {} seldepth {} score {} nodes {} nps {} time {} pv {}",
                     r.depth,
+                    r.seldepth,
                     kind,
                     r.nodes,
+                    u128::from(r.nodes) * 1000 / ms,
+                    ms,
                     r.best.as_ref().map(move_text).unwrap_or_default()
                 ));
             });

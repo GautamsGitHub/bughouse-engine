@@ -28,6 +28,91 @@ pub struct Game {
     /// None while running. Otherwise the outcome from team 1's point of view:
     /// +MATE (team 1 wins), -MATE (team 2 wins), or 0 (draw by stalemate).
     pub result: Option<i32>,
+    /// Zobrist hash of each board on its own (pieces, promoted flags, pockets, turn, castling, ep).
+    /// Kept up to date by `push`, which rehashes only the boards it changes.
+    board_hash: [u64; 2],
+}
+
+/// Zobrist keys, generated at compile time with splitmix64.
+mod zobrist {
+    const fn splitmix(state: u64) -> u64 {
+        let mut z = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Number of distinct pocket counts with their own key. Larger counts share the last key.
+    pub const POCKET_COUNTS: usize = 32;
+
+    // Layout per board: pieces 2*6*64, promoted 64, pockets 2*5*POCKET_COUNTS, castling 64,
+    // ep file 8, black to move 1. Then 4 phase keys after both boards.
+    pub const PIECES: usize = 0;
+    pub const PROMOTED: usize = PIECES + 2 * 6 * 64;
+    pub const POCKETS: usize = PROMOTED + 64;
+    pub const CASTLING: usize = POCKETS + 2 * 5 * POCKET_COUNTS;
+    pub const EP: usize = CASTLING + 64;
+    pub const TURN: usize = EP + 8;
+    pub const PER_BOARD: usize = TURN + 1;
+    pub const PHASE: usize = 2 * PER_BOARD;
+    pub const TOTAL: usize = PHASE + 4;
+
+    pub static KEYS: [u64; TOTAL] = {
+        let mut keys = [0u64; TOTAL];
+        let mut i = 0;
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        while i < TOTAL {
+            state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            keys[i] = splitmix(state);
+            i += 1;
+        }
+        keys
+    };
+}
+
+/// Hash of one board's full state. `idx` selects the key set, so the same board on A and B hashes
+/// differently.
+pub fn hash_board(board: &Crazyhouse, idx: usize) -> u64 {
+    use zobrist::*;
+    let base = idx * PER_BOARD;
+    let mut h = 0u64;
+    let pieces = board.board();
+    for color in Color::ALL {
+        let ours = pieces.by_color(color);
+        for role in Role::ALL {
+            let offset = base + PIECES + (color as usize * 6 + role as usize - 1) * 64;
+            for sq in ours & pieces.by_role(role) {
+                h ^= KEYS[offset + sq as usize];
+            }
+        }
+    }
+    for sq in board.promoted() {
+        h ^= KEYS[base + PROMOTED + sq as usize];
+    }
+    if let Some(pockets) = board.pockets() {
+        for color in Color::ALL {
+            for role in [Role::Pawn, Role::Knight, Role::Bishop, Role::Rook, Role::Queen] {
+                let n = pockets[color][role] as usize;
+                if n > 0 {
+                    let slot = (color as usize * 5 + role as usize - 1) * POCKET_COUNTS
+                        + n.min(POCKET_COUNTS - 1);
+                    h ^= KEYS[base + POCKETS + slot];
+                }
+            }
+        }
+    }
+    for sq in board.castles().castling_rights() {
+        h ^= KEYS[base + CASTLING + sq as usize];
+    }
+    // Pseudo-legal rather than legal: much cheaper, and a superset of the state, so equal hashes
+    // still mean equal positions. At worst a transposition is missed.
+    if let Some(ep) = board.pseudo_legal_ep_square() {
+        h ^= KEYS[base + EP + ep.file() as usize];
+    }
+    if board.turn() == Color::Black {
+        h ^= KEYS[base + TURN];
+    }
+    h
 }
 
 /// Plies already played on one board, from its FEN move counter and side to move.
@@ -69,9 +154,23 @@ impl Game {
                 if idx == 0 { "a" } else { "b" }
             ));
         }
-        let mut game = Game { boards, phase, result: None };
+        let board_hash = [hash_board(&boards[0], 0), hash_board(&boards[1], 1)];
+        let mut game = Game { boards, phase, result: None, board_hash };
         game.result = game.terminal_result_for(0).or_else(|| game.terminal_result_for(1));
         Ok(game)
+    }
+
+    /// Zobrist hash of the whole two-board state: both boards with their pockets, promoted flags,
+    /// castling and en passant, plus the phase in the fixed order. Move counters are not hashed.
+    pub fn hash(&self) -> u64 {
+        self.board_hash[0] ^ self.board_hash[1] ^ zobrist::KEYS[zobrist::PHASE + self.phase as usize]
+    }
+
+    /// Hash recomputed from scratch, for checking the cached value.
+    pub fn hash_from_scratch(&self) -> u64 {
+        hash_board(&self.boards[0], 0)
+            ^ hash_board(&self.boards[1], 1)
+            ^ zobrist::KEYS[zobrist::PHASE + self.phase as usize]
     }
 
     /// (board, colour) of the seat to move.
@@ -100,6 +199,7 @@ impl Game {
         let captured = captured_piece(&self.boards[idx], m, mover_color);
 
         let mut boards = self.boards.clone();
+        let mut board_hash = self.board_hash;
         boards[idx].play_unchecked(m);
         if let Some((color, role)) = captured {
             // shakmaty's Crazyhouse also files the captured piece in the mover's own pocket on this
@@ -107,9 +207,11 @@ impl Game {
             boards[idx] = remove_from_pocket(&boards[idx], Piece { color: mover_color, role });
             let partner = 1 - idx;
             boards[partner] = add_to_pocket(&boards[partner], Piece { color, role });
+            board_hash[partner] = hash_board(&boards[partner], partner);
         }
+        board_hash[idx] = hash_board(&boards[idx], idx);
 
-        let mut next = Game { boards, phase: (self.phase + 1) % 4, result: None };
+        let mut next = Game { boards, phase: (self.phase + 1) % 4, result: None, board_hash };
         next.result = next.terminal_result_for(idx);
         next
     }
@@ -117,6 +219,11 @@ impl Game {
     /// Result if the board that just moved has its side to move mated or stalemated.
     fn terminal_result_for(&self, idx: usize) -> Option<i32> {
         let board = &self.boards[idx];
+        if !board.is_check() && has_legal_drop(board) {
+            // Out of check every drop onto an empty square is legal, so the board is not over.
+            // This skips a full move generation on most plies.
+            return None;
+        }
         if !board.legal_moves().is_empty() {
             return None;
         }
@@ -127,6 +234,17 @@ impl Game {
             Some(0)
         }
     }
+}
+
+/// True if the side to move holds a pocket piece that has an empty square to go to (pawns not on
+/// the first or last rank). Only meaningful out of check, where any such drop is legal.
+fn has_legal_drop(board: &Crazyhouse) -> bool {
+    let Some(pockets) = board.pockets() else { return false };
+    let mine = &pockets[board.turn()];
+    let empty = !board.board().occupied();
+    let pieces = mine.knight + mine.bishop + mine.rook + mine.queen;
+    (pieces > 0 && empty.any())
+        || (mine.pawn > 0 && (empty & !shakmaty::Bitboard::BACKRANKS).any())
 }
 
 /// Piece handed to the partner, or None if the move captures nothing. The captured piece keeps its

@@ -2,13 +2,14 @@
 //!   bench gen <count> <seed> <max_ply>            write positions "fenA | fenB" to stdout
 //!   bench movegen <file> <reps>                    legal-move generation throughput
 //!   bench search <file> <depth> <threads>          search nodes/sec over positions
+//!   bench detail <file> <depth> <threads>          per-position best move, score, nodes, time
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use bughouse_uci::game::Game;
 use bughouse_uci::eval::evaluate;
-use bughouse_uci::search::{search, Control};
+use bughouse_uci::search::{search_with, Control, Options, TranspositionTable, DEFAULT_HASH_MB};
 use shakmaty::{fen::Fen, EnPassantMode, Position};
 
 struct Lcg(u64);
@@ -37,9 +38,82 @@ fn load(path: &str) -> Vec<Game> {
         .collect()
 }
 
+/// Search options from the BENCH_OPTS environment variable, e.g. "plain" or "nott,nopvs".
+fn opts() -> Options {
+    Options::parse(&std::env::var("BENCH_OPTS").unwrap_or_default()).expect("BENCH_OPTS")
+}
+
+/// One game: team 1 searches with `opts[0]`, team 2 with `opts[1]`, both with `evaluate` and a
+/// fixed time per move. Returns the result for team 1 (+1, 0, -1) and the plies played.
+fn play_options_game(
+    opening: &Game,
+    opts: [Options; 2],
+    movetime: std::time::Duration,
+    max_plies: usize,
+) -> (i32, usize) {
+    let mut game = opening.clone();
+    let tts = [TranspositionTable::new(DEFAULT_HASH_MB), TranspositionTable::new(DEFAULT_HASH_MB)];
+    for plies in 0..max_plies {
+        if let Some(result) = game.result {
+            return (result.signum(), plies);
+        }
+        let side = usize::from(game.team_to_move() == 2);
+        let stop = AtomicBool::new(false);
+        let control = Control { stop: &stop, deadline: Some(Instant::now() + movetime), eval: &evaluate };
+        let res = search_with(&game, 64, 1, &control, opts[side], &tts[side], |_| {});
+        match res.best {
+            Some(m) => game = game.push(m),
+            None => return (0, plies),
+        }
+    }
+    (0, max_plies)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
+        Some("match") => {
+            // bench match <openings> <games> <movetime-ms> <workers> <max-plies> <optsA> <optsB>
+            let openings = load(&args[2]);
+            let games: usize = args[3].parse().unwrap();
+            let movetime = std::time::Duration::from_millis(args[4].parse().unwrap());
+            let workers: usize = args[5].parse().unwrap();
+            let max_plies: usize = args[6].parse().unwrap();
+            let a = Options::parse(&args[7]).unwrap();
+            let b = Options::parse(&args[8]).unwrap();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let score = std::sync::Mutex::new((0usize, 0usize, 0usize));
+            std::thread::scope(|scope| {
+                for _ in 0..workers.max(1) {
+                    scope.spawn(|| loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= games {
+                            break;
+                        }
+                        let opening = &openings[(i / 2) % openings.len()];
+                        // A plays team 1 on even games, team 2 on odd games.
+                        let a_team1 = i % 2 == 0;
+                        let opts = if a_team1 { [a, b] } else { [b, a] };
+                        let (r, plies) = play_options_game(opening, opts, movetime, max_plies);
+                        let r_a = if a_team1 { r } else { -r };
+                        let mut s = score.lock().unwrap();
+                        match r_a {
+                            1 => s.0 += 1,
+                            0 => s.1 += 1,
+                            _ => s.2 += 1,
+                        }
+                        println!("game {i}: A {} in {plies} plies (W {} D {} L {})",
+                            ["loses", "draws", "wins"][(r_a + 1) as usize], s.0, s.1, s.2);
+                        let _ = io::stdout().flush();
+                    });
+                }
+            });
+            let (w, d, l) = score.into_inner().unwrap();
+            let n = (w + d + l) as f64;
+            let p = (w as f64 + 0.5 * d as f64) / n;
+            println!("A {} vs B {}: W {w} D {d} L {l}, score {p:.3}, Elo {:+.0}",
+                args[7], args[8], -400.0 * (1.0 / p - 1.0).log10());
+        }
         Some("gen") => {
             let count: usize = args[2].parse().unwrap();
             let mut rng = Lcg(args[3].parse().unwrap());
@@ -87,6 +161,37 @@ fn main() {
                 total as f64 / calls
             );
         }
+        Some("prof") => {
+            // Cost of the per-node primitives over every legal child of each position.
+            let games = load(&args[2]);
+            let reps: usize = args[3].parse().unwrap();
+            let children: Vec<Game> = games
+                .iter()
+                .flat_map(|g| g.legal_moves().into_iter().map(|m| g.push(m)).collect::<Vec<_>>())
+                .collect();
+            let moves: Vec<(Game, shakmaty::Move)> = games
+                .iter()
+                .flat_map(|g| g.legal_moves().into_iter().map(|m| (g.clone(), m)).collect::<Vec<_>>())
+                .collect();
+            let time = |label: &str, n: usize, f: &mut dyn FnMut() -> u64| {
+                let t = Instant::now();
+                let mut sink = 0u64;
+                for _ in 0..reps {
+                    sink = sink.wrapping_add(f());
+                }
+                let ns = t.elapsed().as_nanos() as f64 / (reps * n) as f64;
+                println!("{label:12} {ns:8.0} ns/call  (sink {sink})");
+            };
+            let n = children.len();
+            time("legal_moves", n, &mut || children.iter().map(|c| c.legal_moves().len() as u64).sum());
+            time("evaluate", n, &mut || children.iter().map(|c| evaluate(c) as u64).sum());
+            time("hash", n, &mut || children.iter().map(|c| c.hash_from_scratch()).sum());
+            let quiet: Vec<_> = moves.iter().filter(|(_, m)| !m.is_capture()).collect();
+            let caps: Vec<_> = moves.iter().filter(|(_, m)| m.is_capture()).collect();
+            time("push quiet", quiet.len(), &mut || quiet.iter().map(|(g, m)| g.push(*m).phase as u64).sum());
+            time("push capture", caps.len(), &mut || caps.iter().map(|(g, m)| g.push(*m).phase as u64).sum());
+            time("clone", n, &mut || children.iter().map(|c| c.clone().phase as u64).sum());
+        }
         Some("search") => {
             let games = load(&args[2]);
             let depth: u32 = args[3].parse().unwrap();
@@ -96,7 +201,8 @@ fn main() {
             let mut nodes = 0u64;
             let start = Instant::now();
             for g in &games {
-                let res = search(g, depth, threads, &control, |_| {});
+                let tt = TranspositionTable::new(DEFAULT_HASH_MB);
+                let res = search_with(g, depth, threads, &control, opts(), &tt, |_| {});
                 nodes += res.nodes;
             }
             let secs = start.elapsed().as_secs_f64();
@@ -108,6 +214,40 @@ fn main() {
                 nodes as f64 / secs
             );
         }
-        _ => eprintln!("usage: bench gen|movegen|search ..."),
+        Some("detail") => {
+            let games = load(&args[2]);
+            let depth: u32 = args[3].parse().unwrap();
+            let threads: usize = args[4].parse().unwrap();
+            let stop = AtomicBool::new(false);
+            let control = Control { stop: &stop, deadline: None, eval: &evaluate };
+            let mut nodes = 0u64;
+            let start = Instant::now();
+            for (i, g) in games.iter().enumerate() {
+                let t = Instant::now();
+                let tt = TranspositionTable::new(DEFAULT_HASH_MB);
+                let res = search_with(g, depth, threads, &control, opts(), &tt, |_| {});
+                nodes += res.nodes;
+                let mv = res
+                    .best
+                    .as_ref()
+                    .map(|m| m.to_uci(shakmaty::CastlingMode::Standard).to_string())
+                    .unwrap_or_else(|| "-".into());
+                println!(
+                    "{i:3} {mv:8} {:7} {:10} {:8.3} sel {} q {}",
+                    res.score,
+                    res.nodes,
+                    t.elapsed().as_secs_f64(),
+                    res.seldepth,
+                    res.qnodes
+                );
+            }
+            println!(
+                "total depth {depth} threads {threads}: {} positions, {} nodes, {:.3} s",
+                games.len(),
+                nodes,
+                start.elapsed().as_secs_f64()
+            );
+        }
+        _ => eprintln!("usage: bench gen|movegen|search|detail ..."),
     }
 }
