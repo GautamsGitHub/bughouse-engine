@@ -5,3 +5,12 @@ edition = "2024"
 
 [dependencies]
 shakmaty = { version = "0.30.3", features = ["variant"] }
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+
+# Local copy of shakmaty 0.30.3 with one added method, Crazyhouse::pockets_mut, so captures can
+# move a piece between pockets without a to_setup/from_setup round trip. See vendor/shakmaty.
+[patch.crates-io]
+shakmaty = { path = "vendor/shakmaty" }

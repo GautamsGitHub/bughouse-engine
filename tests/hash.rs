@@ -128,3 +128,23 @@ fn random_playouts_keep_cached_hash_and_no_collisions() {
         }
     }
 }
+
+#[test]
+fn cached_hash_matches_scratch_in_random_games() {
+    // Deterministic random playouts: push updates the hash incrementally, so check it after
+    // every move against a full rehash.
+    let mut state = 0x1234_5678_9abc_def0_u64;
+    for _ in 0..200 {
+        let mut g = Game::start();
+        for _ in 0..300 {
+            let moves = g.legal_moves();
+            if moves.is_empty() {
+                break;
+            }
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            let m = moves[(state >> 33) as usize % moves.len()];
+            g = g.push(m);
+            assert_eq!(g.hash(), g.hash_from_scratch());
+        }
+    }
+}
