@@ -1,0 +1,31 @@
+Ablation at depth 2, engine search (src/search.rs as of the baseline commit), December 2026
+==========================================================================================
+
+All matchups were measured with the OLD default (pocket_wait = 100) and before the pawn-drop fix
+to drop_threat (back-rank squares counted even when the enemy held only pawns). "-term" means
+default with that term at 0; "X/Y" is X against Y; a bare name plays against material.
+
+Openings: first 300 of openings/balanced1000.txt, each played twice with the teams swapped.
+Error bars are 95%: "tri" treats games as independent, "penta" uses the opening pair as the
+sample. 7 worker threads; 3000 games in 927 s.
+
+reproduce: ablate openings/balanced1000.txt 300 2 7 300 default -king_danger/default \
+  -drop_threat/default -pocket_wait/default -mobility/default
+
+depth 2 (engine search), 300 openings x 2 colours per matchup, max 300 plies, 927s
+default                                  n  600 | W  451 D   3 L  146 | score 0.754 | Elo  +195 +/-  32 (tri) +/-  29 (penta) | LOS 100.0% | penta [7, 0, 132, 3, 158] | plies 73, 3 capped
+-king_danger/default                     n  600 | W  300 D   1 L  299 | score 0.501 | Elo    +1 +/-  28 (tri) +/-  23 (penta) | LOS  52.0% | penta [49, 0, 201, 1, 49] | plies 77, 1 capped
+-drop_threat/default                     n  600 | W  288 D   2 L  310 | score 0.482 | Elo   -13 +/-  28 (tri) +/-  18 (penta) | LOS   8.2% | penta [37, 0, 237, 0, 26] | plies 76, 2 capped
+-pocket_wait/default                     n  600 | W  306 D   1 L  293 | score 0.511 | Elo    +8 +/-  28 (tri) +/-  20 (penta) | LOS  77.2% | penta [35, 0, 223, 1, 41] | plies 77, 1 capped
+-mobility/default                        n  600 | W  265 D   3 L  332 | score 0.444 | Elo   -39 +/-  28 (tri) +/-  22 (penta) | LOS   0.0% | penta [63, 2, 204, 1, 30] | plies 79, 3 capped
+
+Share of points won by team 1, whichever engine held it (results/pairs.py): 19-30%.
+
+Caveats
+-------
+- Depth 2 is degenerate in the fixed order: team 1's moves are answered 3 plies later, so a
+  depth-2 search never sees the reply to its own move. With the stand-pat reference search
+  (ablate --standpat) team 1 lost every one of ~250 depth-2 games, so that run was abandoned.
+  The engine's forced-capture quiescence hides this partly (team 1 still scores 19-30%).
+- The engine's quiescence must capture whenever it can (tests/qsearch_standpat.rs), which adds
+  noise to every leaf. Prefer the depth-3 stand-pat table (ablation-d3-standpat.txt).
