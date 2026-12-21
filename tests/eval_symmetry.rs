@@ -40,6 +40,7 @@ fn weight_sets() -> Vec<Weights> {
         d,
         Weights::OFF,
         Weights { pocket_wait: 0, ..d },
+        Weights { pocket_wait: 100, ..d },
         Weights { king_danger: 300, drop_threat: 300, ..d },
     ]
 }

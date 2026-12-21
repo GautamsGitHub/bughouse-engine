@@ -33,7 +33,10 @@ pub struct Weights {
 
 impl Weights {
     pub const DEFAULT: Weights = Weights {
-        pocket_wait: 100,
+        // Off: at depth 3 (reference search with stand-pat) switching the waiting discount off
+        // gained +44 +/- 36 Elo on 100 opening pairs and +35 +/- 33 on 100 fresh pairs; at depth 2
+        // with the engine search it was neutral (+8 +/- 20). See results/ablation-*.txt.
+        pocket_wait: 0,
         pocket_pawn: 100,
         centre: 100,
         mobility: 100,
