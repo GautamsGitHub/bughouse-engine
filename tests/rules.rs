@@ -30,7 +30,7 @@ fn fixed_order_cycles_seats() {
 
 #[test]
 fn cur_order_cycles_seats() {
-    let g = Game::start_with(bughouse_uci::game::SeatOrder::Cur);
+    let g = Game::start_with(bughouse_uci::game::SeatOrder::Skew);
     assert_eq!(g.seat_to_move(), (0, Color::White)); // A-White
     let g = play(&g, "e2e4");
     assert_eq!(g.seat_to_move(), (1, Color::White)); // B-White

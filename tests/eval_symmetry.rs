@@ -2,7 +2,7 @@
 //!
 //! - Colour-mirroring both boards turns team 1's pieces into team 2's: the score negates.
 //! - Swapping the boards also turns team 1 into team 2: the score negates.
-//! - Doing both maps every seat to its team-mate's seat two plies later in the CUR order, so with
+//! - Doing both maps every seat to its team-mate's seat two plies later in the SKEW order, so with
 //!   the phase shifted by two the score is unchanged, including pocket waiting discounts.
 //! - In any order, a team-swapping map that rotates the order is checked with waiting discounts.
 
@@ -80,10 +80,10 @@ fn board_swap_negates_score() {
 #[test]
 fn board_swap_plus_mirror_keeps_score() {
     for g in games() {
-        // CUR: A-White, B-White, B-Black, A-Black. The map sends each seat two plies on.
-        let cur = bughouse_uci::game::SeatOrder::Cur;
-        let g = Game::from_parts_with(g.boards.clone(), g.phase, g.result, cur);
-        let s = Game::from_parts_with([mirror(&g.boards[1]), mirror(&g.boards[0])], (g.phase + 2) % 4, None, cur);
+        // SKEW: A-White, B-White, B-Black, A-Black. The map sends each seat two plies on.
+        let skew = bughouse_uci::game::SeatOrder::Skew;
+        let g = Game::from_parts_with(g.boards.clone(), g.phase, g.result, skew);
+        let s = Game::from_parts_with([mirror(&g.boards[1]), mirror(&g.boards[0])], (g.phase + 2) % 4, None, skew);
         for w in weight_sets() {
             assert_eq!(evaluate_with(&g, &w), evaluate_with(&s, &w), "{w:?}");
         }

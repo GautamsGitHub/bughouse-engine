@@ -79,13 +79,13 @@ pub struct Options {
     pub qevasion: bool,
     /// Report only iterations whose leaves come right after a move by B-White or A-Black, so
     /// the last main-search move is answered by the next seat on its own board (in quiescence).
-    /// Under the CUR order, the other parity leaves A-White's and B-Black's last moves
+    /// Under the SKEW order, the other parity leaves A-White's and B-Black's last moves
     /// unanswered for three plies, which biases the search against team 1.
     pub parity: bool,
     /// Stand-pat modes: at a main-search leaf, each board's next seat must get a move (its reply
     /// to the last main-search move on that board) before anyone may stand pat. Until then a seat
     /// passes instead of standing pat; a seat that is not its board's reply only passes (or
-    /// recaptures). Under the CUR order one of the last two main-search moves is always team 1's
+    /// recaptures). Under the SKEW order one of the last two main-search moves is always team 1's
     /// and its reply would otherwise sit two or three plies into quiescence.
     pub qreply: bool,
     /// Stand-pat modes: at the first quiescence ply, if not in check, also search non-captures

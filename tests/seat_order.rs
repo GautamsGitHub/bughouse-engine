@@ -1,4 +1,4 @@
-//! Every seat order (CUR, SYM, MIX): legal play follows the order, the incremental hash matches a
+//! Every seat order (SKEW, SYM, MIX): legal play follows the order, the incremental hash matches a
 //! full rehash, and the search's team minimax stays exact when one team moves twice in a row.
 
 use bughouse_uci::eval::evaluate_material;
@@ -79,13 +79,13 @@ fn random_playouts_follow_order_and_hash() {
 
 #[test]
 fn cur_positions_load_in_every_order() {
-    // Openings are written by CUR games; other orders take the phase from the sides to move.
+    // Openings are written by SKEW games; other orders take the phase from the sides to move.
     let text = std::fs::read_to_string("openings/balanced1000.txt").unwrap();
     for line in text.lines().take(200) {
         let (a, b) = line.split_once('|').unwrap();
-        let cur = Game::from_fens_with(a.trim(), b.trim(), SeatOrder::Cur).unwrap();
+        let skew = Game::from_fens_with(a.trim(), b.trim(), SeatOrder::Skew).unwrap();
         for order in SeatOrder::ALL {
-            let both_black = cur.boards.iter().all(|x| x.turn() == Color::Black);
+            let both_black = skew.boards.iter().all(|x| x.turn() == Color::Black);
             if order == SeatOrder::Mix && both_black {
                 // MIX never has both Blacks to move (A-White, A-Black, B-White, B-Black).
                 assert!(Game::from_fens_with(a.trim(), b.trim(), order).is_err());
@@ -94,8 +94,8 @@ fn cur_positions_load_in_every_order() {
             let g = Game::from_fens_with(a.trim(), b.trim(), order).unwrap();
             let (idx, c) = g.seat_to_move();
             assert_eq!(g.boards[idx].turn(), c);
-            if order == SeatOrder::Cur {
-                assert_eq!(g.phase, cur.phase);
+            if order == SeatOrder::Skew {
+                assert_eq!(g.phase, skew.phase);
             }
         }
     }

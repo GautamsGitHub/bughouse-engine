@@ -35,11 +35,11 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let text = std::fs::read_to_string(&args[1]).expect("file");
     let stop = args.get(2).cloned();
-    // Files written before the SYM default follow A, B, b, a: the CUR order. BUGHOUSE_ORDER
+    // Files written before the SYM default follow A, B, b, a: the SKEW order. BUGHOUSE_ORDER
     // selects another (e.g. sym for games written by `play` now).
     let order = match std::env::var("BUGHOUSE_ORDER") {
         Ok(s) if !s.trim().is_empty() => bughouse_uci::game::SeatOrder::parse(&s).expect("BUGHOUSE_ORDER"),
-        _ => bughouse_uci::game::SeatOrder::Cur,
+        _ => bughouse_uci::game::SeatOrder::Skew,
     };
     let mut game = Game::start_with(order);
     let tokens: Vec<&str> = text

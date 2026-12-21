@@ -15,14 +15,14 @@ pub const MATE: i32 = 100_000;
 pub const SEATS: [(usize, Color); 4] = SeatOrder::DEFAULT.seats_const();
 
 /// Fixed cyclic ply order of the four seats. White moves first on each board in every order.
-/// SYM is the default: under CUR team 1 scored about 18% in self-play, under SYM about 48%
+/// SYM is the default: under SKEW team 1 scored about 18% in self-play, under SYM about 48%
 /// (results/seatorder.txt).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
 pub enum SeatOrder {
-    /// A-White, B-White, B-Black, A-Black (the old default). Team 1's seats are answered by their
+    /// A-White, B-White, B-Black, A-Black (the default until 2026-12-21, then called CUR). Skewed: team 1's seats are answered by their
     /// opponent on the very next ply; team 2's seats after three plies (two moves on the other
     /// board), which gives team 2 a large advantage.
-    Cur,
+    Skew,
     /// A-White, B-White, A-Black, B-Black. Every seat is answered by its opponent two plies later,
     /// with exactly one move on the other board in between.
     #[default]
@@ -33,12 +33,12 @@ pub enum SeatOrder {
 }
 
 impl SeatOrder {
-    pub const ALL: [SeatOrder; 3] = [SeatOrder::Cur, SeatOrder::Sym, SeatOrder::Mix];
+    pub const ALL: [SeatOrder; 3] = [SeatOrder::Skew, SeatOrder::Sym, SeatOrder::Mix];
     pub const DEFAULT: SeatOrder = SeatOrder::Sym;
 
     const fn seats_const(self) -> [(usize, Color); 4] {
         match self {
-            SeatOrder::Cur => [(0, Color::White), (1, Color::White), (1, Color::Black), (0, Color::Black)],
+            SeatOrder::Skew => [(0, Color::White), (1, Color::White), (1, Color::Black), (0, Color::Black)],
             SeatOrder::Sym => [(0, Color::White), (1, Color::White), (0, Color::Black), (1, Color::Black)],
             SeatOrder::Mix => [(0, Color::White), (0, Color::Black), (1, Color::White), (1, Color::Black)],
         }
@@ -47,11 +47,11 @@ impl SeatOrder {
     /// (board, colour) of the seat moving at each phase.
     #[inline]
     pub fn seats(self) -> &'static [(usize, Color); 4] {
-        const CUR: [(usize, Color); 4] = SeatOrder::Cur.seats_const();
+        const SKEW: [(usize, Color); 4] = SeatOrder::Skew.seats_const();
         const SYM: [(usize, Color); 4] = SeatOrder::Sym.seats_const();
         const MIX: [(usize, Color); 4] = SeatOrder::Mix.seats_const();
         match self {
-            SeatOrder::Cur => &CUR,
+            SeatOrder::Skew => &SKEW,
             SeatOrder::Sym => &SYM,
             SeatOrder::Mix => &MIX,
         }
@@ -65,19 +65,19 @@ impl SeatOrder {
 
     pub fn name(self) -> &'static str {
         match self {
-            SeatOrder::Cur => "cur",
+            SeatOrder::Skew => "skew",
             SeatOrder::Sym => "sym",
             SeatOrder::Mix => "mix",
         }
     }
 
-    /// Parses "cur", "sym" or "mix" (case-insensitive).
+    /// Parses "skew" (or "cur"/"current", its name while it was the default), "sym" or "mix" (case-insensitive).
     pub fn parse(s: &str) -> Result<SeatOrder, String> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "cur" | "current" => Ok(SeatOrder::Cur),
+            "skew" | "cur" | "current" => Ok(SeatOrder::Skew),
             "sym" => Ok(SeatOrder::Sym),
             "mix" => Ok(SeatOrder::Mix),
-            other => Err(format!("unknown seat order {other:?} (cur, sym, mix)")),
+            other => Err(format!("unknown seat order {other:?} (skew, sym, mix)")),
         }
     }
 
@@ -357,7 +357,7 @@ impl Game {
         team_of(board, color)
     }
 
-    /// Team of the seat that moves after this one. Under CUR it is always the other team; under
+    /// Team of the seat that moves after this one. Under SKEW it is always the other team; under
     /// SYM and MIX a team sometimes moves twice in a row.
     pub fn next_team(&self) -> u8 {
         let (board, color) = self.order.seats()[(self.phase as usize + 1) % 4];

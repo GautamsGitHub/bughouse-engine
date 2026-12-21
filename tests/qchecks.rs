@@ -15,7 +15,7 @@ struct Case {
     fen_a: &'static str,
     fen_b: &'static str,
     depth: u32,
-    /// Depth in the CUR order. In SYM the defender (A-Black) moves one ply earlier when A-White
+    /// Depth in the SKEW order. In SYM the defender (A-Black) moves one ply earlier when A-White
     /// is to move, so defences use depth - 1 there to keep the threat just past the main search.
     /// Attack: solved if the search reports a forced mate. Defence: solved if the chosen move
     /// does not lose to a mate that a deeper default search finds.
@@ -47,8 +47,8 @@ const MATE_SCORE: i32 = 90_000;
 /// The default before `qchecks` and `qevasion` were switched on.
 const OFF: &str = "noqchecks,noqevasion";
 
-/// Orders the cases are checked in: the default (SYM) and the old CUR.
-const ORDERS: [SeatOrder; 2] = [SeatOrder::Sym, SeatOrder::Cur];
+/// Orders the cases are checked in: the default (SYM) and SKEW.
+const ORDERS: [SeatOrder; 2] = [SeatOrder::Sym, SeatOrder::Skew];
 
 fn game(case: &Case, order: SeatOrder) -> Game {
     // In SYM, A-Black to move means B-Black to move too (A-W, B-W, A-B, B-B): use a quiet board B

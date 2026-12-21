@@ -6,7 +6,7 @@
 //!   bench prof <file> <reps>                       cost of legal_moves, evaluate, hash, push
 //!   bench match <openings> <games> <movetime-ms> <workers> <max-plies> <optsA> <optsB>
 //!                                                  play two search option sets against each other
-//! BUGHOUSE_ORDER (cur, sym, mix) sets the seat order of loaded positions (default: the engine's).
+//! BUGHOUSE_ORDER (skew, sym, mix) sets the seat order of loaded positions (default: the engine's).
 //! BENCH_OPTS (search, detail) sets search options, e.g. "qsp" or "plain,nott"; see Options::parse.
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::AtomicBool;

@@ -87,7 +87,7 @@ impl Engine {
                     "option name Threads type spin default 1 min 1 max 64\n\
                      option name Hash type spin default {DEFAULT_HASH_MB} min 1 max 4096\n\
                      option name SearchOptions type string default default\n\
-                     option name SeatOrder type combo default {} var cur var sym var mix\nuciok",
+                     option name SeatOrder type combo default {} var skew var sym var mix\nuciok",
                     SeatOrder::default().name()
                 );
             }
