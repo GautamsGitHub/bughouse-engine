@@ -1,0 +1,7 @@
+[package]
+name = "bughouse-uci"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+shakmaty = { version = "0.30.3", features = ["variant"] }
