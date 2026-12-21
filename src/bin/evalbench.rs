@@ -61,4 +61,6 @@ fn main() {
     let new = time("new", &games, rounds, &|g| evaluate_with(g, &d));
     let old = time("reference", &games, rounds, &|g| eval_reference::reference_evaluate_with(g, &d));
     println!("speed-up {:.2}x", old / new);
+    let sc = Weights { safe_checks: 100, boxed_king: 100, ..d };
+    time("safe_checks", &games, rounds, &|g| evaluate_with(g, &sc));
 }
