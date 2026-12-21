@@ -76,10 +76,15 @@ pub fn hash_board(board: &Crazyhouse, idx: usize) -> u64 {
     use zobrist::*;
     let base = idx * PER_BOARD;
     let mut h = 0u64;
-    for (sq, piece) in board.board().iter() {
-        let c = piece.color as usize;
-        let r = piece.role as usize - 1;
-        h ^= KEYS[base + PIECES + (c * 6 + r) * 64 + sq as usize];
+    let pieces = board.board();
+    for color in Color::ALL {
+        let ours = pieces.by_color(color);
+        for role in Role::ALL {
+            let offset = base + PIECES + (color as usize * 6 + role as usize - 1) * 64;
+            for sq in ours & pieces.by_role(role) {
+                h ^= KEYS[offset + sq as usize];
+            }
+        }
     }
     for sq in board.promoted() {
         h ^= KEYS[base + PROMOTED + sq as usize];
@@ -99,7 +104,9 @@ pub fn hash_board(board: &Crazyhouse, idx: usize) -> u64 {
     for sq in board.castles().castling_rights() {
         h ^= KEYS[base + CASTLING + sq as usize];
     }
-    if let Some(ep) = board.legal_ep_square() {
+    // Pseudo-legal rather than legal: much cheaper, and a superset of the state, so equal hashes
+    // still mean equal positions. At worst a transposition is missed.
+    if let Some(ep) = board.pseudo_legal_ep_square() {
         h ^= KEYS[base + EP + ep.file() as usize];
     }
     if board.turn() == Color::Black {
@@ -212,6 +219,11 @@ impl Game {
     /// Result if the board that just moved has its side to move mated or stalemated.
     fn terminal_result_for(&self, idx: usize) -> Option<i32> {
         let board = &self.boards[idx];
+        if !board.is_check() && has_legal_drop(board) {
+            // Out of check every drop onto an empty square is legal, so the board is not over.
+            // This skips a full move generation on most plies.
+            return None;
+        }
         if !board.legal_moves().is_empty() {
             return None;
         }
@@ -222,6 +234,17 @@ impl Game {
             Some(0)
         }
     }
+}
+
+/// True if the side to move holds a pocket piece that has an empty square to go to (pawns not on
+/// the first or last rank). Only meaningful out of check, where any such drop is legal.
+fn has_legal_drop(board: &Crazyhouse) -> bool {
+    let Some(pockets) = board.pockets() else { return false };
+    let mine = &pockets[board.turn()];
+    let empty = !board.board().occupied();
+    let pieces = mine.knight + mine.bishop + mine.rook + mine.queen;
+    (pieces > 0 && empty.any())
+        || (mine.pawn > 0 && (empty & !shakmaty::Bitboard::BACKRANKS).any())
 }
 
 /// Piece handed to the partner, or None if the move captures nothing. The captured piece keeps its

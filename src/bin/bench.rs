@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use bughouse_uci::game::Game;
 use bughouse_uci::eval::evaluate;
-use bughouse_uci::search::{search, Control};
+use bughouse_uci::search::{search_with, Control, Options, TranspositionTable, DEFAULT_HASH_MB};
 use shakmaty::{fen::Fen, EnPassantMode, Position};
 
 struct Lcg(u64);
@@ -36,6 +36,11 @@ fn load(path: &str) -> Vec<Game> {
             Game::from_fens(a.trim(), b.trim()).unwrap()
         })
         .collect()
+}
+
+/// Search options from the BENCH_OPTS environment variable, e.g. "plain" or "nott,nopvs".
+fn opts() -> Options {
+    Options::parse(&std::env::var("BENCH_OPTS").unwrap_or_default()).expect("BENCH_OPTS")
 }
 
 fn main() {
@@ -88,6 +93,37 @@ fn main() {
                 total as f64 / calls
             );
         }
+        Some("prof") => {
+            // Cost of the per-node primitives over every legal child of each position.
+            let games = load(&args[2]);
+            let reps: usize = args[3].parse().unwrap();
+            let children: Vec<Game> = games
+                .iter()
+                .flat_map(|g| g.legal_moves().into_iter().map(|m| g.push(m)).collect::<Vec<_>>())
+                .collect();
+            let moves: Vec<(Game, shakmaty::Move)> = games
+                .iter()
+                .flat_map(|g| g.legal_moves().into_iter().map(|m| (g.clone(), m)).collect::<Vec<_>>())
+                .collect();
+            let time = |label: &str, n: usize, f: &mut dyn FnMut() -> u64| {
+                let t = Instant::now();
+                let mut sink = 0u64;
+                for _ in 0..reps {
+                    sink = sink.wrapping_add(f());
+                }
+                let ns = t.elapsed().as_nanos() as f64 / (reps * n) as f64;
+                println!("{label:12} {ns:8.0} ns/call  (sink {sink})");
+            };
+            let n = children.len();
+            time("legal_moves", n, &mut || children.iter().map(|c| c.legal_moves().len() as u64).sum());
+            time("evaluate", n, &mut || children.iter().map(|c| evaluate(c) as u64).sum());
+            time("hash", n, &mut || children.iter().map(|c| c.hash_from_scratch()).sum());
+            let quiet: Vec<_> = moves.iter().filter(|(_, m)| !m.is_capture()).collect();
+            let caps: Vec<_> = moves.iter().filter(|(_, m)| m.is_capture()).collect();
+            time("push quiet", quiet.len(), &mut || quiet.iter().map(|(g, m)| g.push(*m).phase as u64).sum());
+            time("push capture", caps.len(), &mut || caps.iter().map(|(g, m)| g.push(*m).phase as u64).sum());
+            time("clone", n, &mut || children.iter().map(|c| c.clone().phase as u64).sum());
+        }
         Some("search") => {
             let games = load(&args[2]);
             let depth: u32 = args[3].parse().unwrap();
@@ -97,7 +133,8 @@ fn main() {
             let mut nodes = 0u64;
             let start = Instant::now();
             for g in &games {
-                let res = search(g, depth, threads, &control, |_| {});
+                let tt = TranspositionTable::new(DEFAULT_HASH_MB);
+                let res = search_with(g, depth, threads, &control, opts(), &tt, |_| {});
                 nodes += res.nodes;
             }
             let secs = start.elapsed().as_secs_f64();
@@ -119,7 +156,8 @@ fn main() {
             let start = Instant::now();
             for (i, g) in games.iter().enumerate() {
                 let t = Instant::now();
-                let res = search(g, depth, threads, &control, |_| {});
+                let tt = TranspositionTable::new(DEFAULT_HASH_MB);
+                let res = search_with(g, depth, threads, &control, opts(), &tt, |_| {});
                 nodes += res.nodes;
                 let mv = res
                     .best
@@ -127,10 +165,12 @@ fn main() {
                     .map(|m| m.to_uci(shakmaty::CastlingMode::Standard).to_string())
                     .unwrap_or_else(|| "-".into());
                 println!(
-                    "{i:3} {mv:8} {:7} {:10} {:8.3}",
+                    "{i:3} {mv:8} {:7} {:10} {:8.3} sel {} q {}",
                     res.score,
                     res.nodes,
-                    t.elapsed().as_secs_f64()
+                    t.elapsed().as_secs_f64(),
+                    res.seldepth,
+                    res.qnodes
                 );
             }
             println!(

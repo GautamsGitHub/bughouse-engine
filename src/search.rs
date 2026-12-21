@@ -1,16 +1,23 @@
-//! Iterative-deepening team minimax with alpha-beta and capture quiescence.
+//! Iterative-deepening team minimax with alpha-beta, a shared transposition table, killer moves,
+//! a history heuristic and capture quiescence.
 //!
 //! Team 1 maximises and team 2 minimises. The fixed ply order puts consecutive plies on
-//! opposite teams, so this is plain minimax over teams rather than negamax.
+//! opposite teams, so this is plain minimax over teams rather than negamax. Every score, bound
+//! and window in this file is from team 1's point of view.
 //!
 //! Parallelism is at the root only: threads share one atomic bound and take root moves from a
-//! shared counter. The best move and its score are shared under a mutex.
+//! shared counter. The best move and its score are shared under a mutex. The transposition table
+//! is shared by all threads with lockless entries; killers and history are per thread.
+//!
+//! There is deliberately no null-move or futility pruning: passing is not free in bughouse (the
+//! partner board keeps moving and pockets fill up), and quiet moves can change material through
+//! drops and handovers.
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use shakmaty::{Move, MoveList};
+use shakmaty::{Move, MoveList, Role};
 
 use crate::game::{Game, MATE};
 
@@ -31,15 +38,304 @@ pub struct Control<'a> {
     pub eval: Evaluator<'a>,
 }
 
+/// Search features that can be switched off, for measurement.
+#[derive(Debug, Clone, Copy)]
+pub struct Options {
+    /// Probe and store the transposition table (cutoffs and TT-move ordering).
+    pub tt: bool,
+    /// Use the TT score for cutoffs. With this off the table only orders moves.
+    pub tt_cutoffs: bool,
+    pub killers: bool,
+    pub history: bool,
+    /// Principal variation search: null-window searches after the first move, re-searched on
+    /// fail. Returns the same minimax value as full-window alpha-beta.
+    pub pvs: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { tt: true, tt_cutoffs: true, killers: true, history: true, pvs: true }
+    }
+}
+
+impl Options {
+    /// Plain alpha-beta, as before the TT and ordering heuristics.
+    pub fn plain() -> Self {
+        Options { tt: false, tt_cutoffs: false, killers: false, history: false, pvs: false }
+    }
+
+    /// Parse a comma-separated list such as "notr,nopvs" or "plain" on top of the defaults.
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let mut o = Options::default();
+        for word in text.split(',').map(str::trim).filter(|w| !w.is_empty()) {
+            match word {
+                "default" | "all" => o = Options::default(),
+                "plain" => o = Options::plain(),
+                "tt" => o.tt = true,
+                "nott" => o.tt = false,
+                "ttcut" => o.tt_cutoffs = true,
+                "nottcut" => o.tt_cutoffs = false,
+                "killers" => o.killers = true,
+                "nokillers" => o.killers = false,
+                "history" => o.history = true,
+                "nohistory" => o.history = false,
+                "pvs" => o.pvs = true,
+                "nopvs" => o.pvs = false,
+                other => return Err(format!("unknown search option {other}")),
+            }
+        }
+        Ok(o)
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Transposition table
+
+/// Bound type of a stored score, from team 1's point of view at both node types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bound {
+    /// True value is exactly the score.
+    Exact = 1,
+    /// True value is at least the score (search failed high: score >= beta).
+    Lower = 2,
+    /// True value is at most the score (search failed low: score <= alpha).
+    Upper = 3,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TtEntry {
+    pub score: i32,
+    pub depth: u8,
+    pub bound: Bound,
+    /// Encoded move, 0 if none.
+    pub mv: u16,
+}
+
+struct Slot {
+    /// Hash XOR data, so a torn write from another thread fails the key check.
+    check: AtomicU64,
+    data: AtomicU64,
+}
+
+/// Lockless shared transposition table. Buckets of two slots: the first keeps the deepest entry
+/// (or the newest search's), the second always takes the latest store.
+pub struct TranspositionTable {
+    slots: Vec<Slot>,
+    mask: usize,
+    generation: AtomicU64,
+}
+
+const SLOT_BYTES: usize = 16;
+
+impl TranspositionTable {
+    /// A table using about `mb` megabytes (rounded down to a power of two slots, minimum 2^10).
+    pub fn new(mb: usize) -> Self {
+        let want = (mb.max(1) * 1024 * 1024 / SLOT_BYTES).max(1 << 10);
+        let n = 1usize << (usize::BITS - 1 - want.leading_zeros());
+        let slots = (0..n)
+            .map(|_| Slot { check: AtomicU64::new(0), data: AtomicU64::new(0) })
+            .collect();
+        TranspositionTable { slots, mask: (n - 1) & !1, generation: AtomicU64::new(0) }
+    }
+
+    pub fn clear(&self) {
+        for s in &self.slots {
+            s.check.store(0, Ordering::Relaxed);
+            s.data.store(0, Ordering::Relaxed);
+        }
+    }
+
+    /// Start a new search: older entries become preferred for replacement.
+    pub fn new_search(&self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn age(&self) -> u64 {
+        self.generation.load(Ordering::Relaxed) & 0x3f
+    }
+
+    fn pack(e: &TtEntry, age: u64) -> u64 {
+        (e.score as u32 as u64)
+            | (u64::from(e.mv) << 32)
+            | (u64::from(e.depth) << 48)
+            | ((e.bound as u64) << 56)
+            | (age << 58)
+    }
+
+    fn unpack(d: u64) -> Option<TtEntry> {
+        let bound = match (d >> 56) & 3 {
+            1 => Bound::Exact,
+            2 => Bound::Lower,
+            3 => Bound::Upper,
+            _ => return None,
+        };
+        Some(TtEntry {
+            score: d as u32 as i32,
+            mv: (d >> 32) as u16,
+            depth: (d >> 48) as u8,
+            bound,
+        })
+    }
+
+    pub fn probe(&self, hash: u64) -> Option<TtEntry> {
+        let i = (hash as usize) & self.mask;
+        for s in &self.slots[i..i + 2] {
+            let data = s.data.load(Ordering::Relaxed);
+            if s.check.load(Ordering::Relaxed) ^ data == hash {
+                if let Some(e) = Self::unpack(data) {
+                    return Some(e);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn store(&self, hash: u64, entry: TtEntry) {
+        let i = (hash as usize) & self.mask;
+        let age = self.age();
+        let data = Self::pack(&entry, age);
+        let first = &self.slots[i];
+        let second = &self.slots[i + 1];
+        let old = first.data.load(Ordering::Relaxed);
+        let old_hash = first.check.load(Ordering::Relaxed) ^ old;
+        let old_depth = (old >> 48) as u8;
+        let old_gen = old >> 58;
+        let replace_first = old == 0
+            || old_hash == hash
+            || old_gen != age
+            || entry.depth >= old_depth;
+        let slot = if replace_first {
+            // Keep the TT move if the new store has none for the same position.
+            first
+        } else {
+            second
+        };
+        let mut data = data;
+        if entry.mv == 0 {
+            let prev = slot.data.load(Ordering::Relaxed);
+            if slot.check.load(Ordering::Relaxed) ^ prev == hash {
+                data |= prev & (0xffff << 32);
+            }
+        }
+        slot.check.store(hash ^ data, Ordering::Relaxed);
+        slot.data.store(data, Ordering::Relaxed);
+    }
+}
+
+/// 16-bit move code. Bits 0-5 to, 6-11 from, 12-14 kind (promotion role 2-5, 6 en passant,
+/// 7 castle, 0 plain), bit 15 drop (then bits 12-14 hold the dropped role). Never 0 for a real move
+/// (a plain move a1-a1 does not exist).
+pub fn encode_move(m: &Move) -> u16 {
+    match *m {
+        Move::Normal { from, to, promotion, .. } => {
+            let kind = promotion.map_or(0, |r| r as u16);
+            (to as u16) | ((from as u16) << 6) | (kind << 12)
+        }
+        Move::EnPassant { from, to } => (to as u16) | ((from as u16) << 6) | (6 << 12),
+        Move::Castle { king, rook } => (rook as u16) | ((king as u16) << 6) | (7 << 12),
+        Move::Put { role, to } => (to as u16) | ((role as u16) << 12) | (1 << 15),
+    }
+}
+
+fn score_to_tt(score: i32, ply: i32) -> i32 {
+    if score >= MATE - MAX_PLY {
+        score + ply
+    } else if score <= -(MATE - MAX_PLY) {
+        score - ply
+    } else {
+        score
+    }
+}
+
+fn score_from_tt(score: i32, ply: i32) -> i32 {
+    if score >= MATE - MAX_PLY {
+        score - ply
+    } else if score <= -(MATE - MAX_PLY) {
+        score + ply
+    } else {
+        score
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Per-thread heuristics
+
+const HISTORY_MAX: i32 = 1 << 14;
+const KILLER_PLIES: usize = MAX_PLY as usize + 8;
+
+/// Killers and history for one thread. Kept across iterations of one search.
+pub struct Heuristics {
+    killers: Vec<[u16; 2]>,
+    /// Indexed by phase (seat), piece kind (6 board roles then 6 drop roles) and target square.
+    history: Vec<i32>,
+}
+
+impl Heuristics {
+    fn new() -> Self {
+        Heuristics { killers: vec![[0; 2]; KILLER_PLIES], history: vec![0; 4 * 12 * 64] }
+    }
+
+    fn history_index(phase: u8, m: &Move) -> usize {
+        let kind = match m {
+            Move::Put { role, .. } => 6 + *role as usize - 1,
+            _ => m.role() as usize - 1,
+        };
+        (phase as usize * 12 + kind) * 64 + m.to() as usize
+    }
+
+    fn reward(&mut self, phase: u8, m: &Move, depth: u32, ply: i32, opts: &Options) {
+        if opts.killers {
+            let code = encode_move(m);
+            let k = &mut self.killers[ply as usize];
+            if k[0] != code {
+                k[1] = k[0];
+                k[0] = code;
+            }
+        }
+        if opts.history {
+            let bonus = (depth * depth).min(400) as i32;
+            self.update_history(phase, m, bonus);
+        }
+    }
+
+    fn penalise(&mut self, phase: u8, m: &Move, depth: u32) {
+        let bonus = (depth * depth).min(400) as i32;
+        self.update_history(phase, m, -bonus);
+    }
+
+    fn update_history(&mut self, phase: u8, m: &Move, bonus: i32) {
+        let h = &mut self.history[Self::history_index(phase, m)];
+        *h += bonus - *h * bonus.abs() / HISTORY_MAX;
+    }
+
+    /// Between iterations: keep killers for the same plies, damp history.
+    fn age(&mut self) {
+        for h in &mut self.history {
+            *h /= 2;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Search
+
 struct Ctx<'a> {
     nodes: u64,
+    qnodes: u64,
+    seldepth: i32,
     control: &'a Control<'a>,
+    tt: &'a TranspositionTable,
+    opts: Options,
+    heur: &'a mut Heuristics,
 }
 
 impl Ctx<'_> {
     #[inline]
-    fn tick(&mut self) -> Result<(), Stopped> {
+    fn tick(&mut self, ply: i32) -> Result<(), Stopped> {
         self.nodes += 1;
+        if ply > self.seldepth {
+            self.seldepth = ply;
+        }
         if self.nodes & 1023 == 0 {
             if self.control.stop.load(Ordering::Relaxed) {
                 return Err(Stopped);
@@ -60,7 +356,11 @@ pub struct SearchResult {
     /// Team 1's point of view.
     pub score: i32,
     pub depth: u32,
+    /// Deepest ply reached, quiescence included, in the last completed iteration.
+    pub seldepth: u32,
     pub nodes: u64,
+    /// Quiescence nodes, a subset of `nodes`.
+    pub qnodes: u64,
 }
 
 fn terminal_score(result: i32, ply: i32) -> i32 {
@@ -73,17 +373,7 @@ fn terminal_score(result: i32, ply: i32) -> i32 {
     }
 }
 
-/// Captures first, ordered by victim value. Drops last.
-fn order(moves: &mut MoveList) {
-    moves.sort_by_cached_key(|m| match m {
-        Move::Normal { capture: Some(role), .. } => -victim_value(*role),
-        Move::EnPassant { .. } => -1,
-        Move::Put { .. } => 1,
-        _ => 0,
-    });
-}
-
-fn victim_value(role: shakmaty::Role) -> i32 {
+fn victim_value(role: Role) -> i32 {
     use shakmaty::Role::*;
     match role {
         Pawn => 100,
@@ -99,6 +389,75 @@ fn is_capture(m: &Move) -> bool {
     matches!(m, Move::Normal { capture: Some(_), .. } | Move::EnPassant { .. })
 }
 
+fn is_quiet(m: &Move) -> bool {
+    !is_capture(m) && m.promotion().is_none()
+}
+
+/// Captures first, ordered by victim value. Drops last. Used at the root and when no heuristics
+/// apply.
+fn order(moves: &mut MoveList) {
+    moves.sort_by_cached_key(|m| match m {
+        Move::Normal { capture: Some(role), .. } => -victim_value(*role),
+        Move::EnPassant { .. } => -1,
+        Move::Put { .. } => 1,
+        _ => 0,
+    });
+}
+
+/// Captures by victim value, then cheaper attacker first (MVV-LVA). Quiescence order.
+fn order_captures(moves: &mut MoveList) {
+    moves.sort_by_cached_key(|m| -capture_score(m));
+}
+
+fn capture_score(m: &Move) -> i32 {
+    match m {
+        Move::Normal { capture: Some(victim), role, promotion, .. } => {
+            victim_value(*victim) * 16 - victim_value(*role) / 64 + promotion.map_or(0, victim_value)
+        }
+        Move::EnPassant { .. } => 100 * 16 - 100 / 64,
+        _ => 0,
+    }
+}
+
+const SCORE_TT: i32 = 1 << 30;
+const SCORE_CAPTURE: i32 = 1 << 28;
+const SCORE_KILLER: i32 = 1 << 26;
+
+/// Higher sorts first: TT move, captures by victim (then cheaper attacker), queen promotions,
+/// killers, then quiet moves and drops by history. Without history, quiet board moves come before
+/// drops as in the plain order.
+fn order_full(moves: &mut MoveList, tt_move: u16, phase: u8, ply: i32, ctx: &Ctx) {
+    let killers = if ctx.opts.killers { ctx.heur.killers[ply as usize] } else { [0, 0] };
+    let use_history = ctx.opts.history;
+    moves.sort_by_cached_key(|m| {
+        let code = encode_move(m);
+        let score = if code == tt_move && tt_move != 0 {
+            SCORE_TT
+        } else {
+            match m {
+                Move::Normal { capture: Some(victim), role, promotion, .. } => {
+                    SCORE_CAPTURE + victim_value(*victim) * 16 - victim_value(*role) / 64
+                        + promotion.map_or(0, victim_value)
+                }
+                Move::EnPassant { .. } => SCORE_CAPTURE + 100 * 16,
+                Move::Normal { promotion: Some(p), .. } => SCORE_CAPTURE + victim_value(*p),
+                _ if code == killers[0] => SCORE_KILLER + 1,
+                _ if code == killers[1] => SCORE_KILLER,
+                _ => {
+                    let h = if use_history {
+                        ctx.heur.history[Heuristics::history_index(phase, m)]
+                    } else {
+                        0
+                    };
+                    // Tie-break: board moves before drops, as in the plain order.
+                    2 * h + i32::from(!m.is_put())
+                }
+            }
+        };
+        -score
+    });
+}
+
 fn alphabeta(
     game: &Game,
     depth: u32,
@@ -107,34 +466,107 @@ fn alphabeta(
     ply: i32,
     ctx: &mut Ctx,
 ) -> Result<i32, Stopped> {
-    ctx.tick()?;
+    ctx.tick(ply)?;
     if let Some(result) = game.result {
         return Ok(terminal_score(result, ply));
     }
     if depth == 0 {
         return quiescence(game, alpha, beta, ply, 0, ctx);
     }
+
+    let hash = game.hash();
+    let mut tt_move = 0u16;
+    if ctx.opts.tt {
+        if let Some(e) = ctx.tt.probe(hash) {
+            tt_move = e.mv;
+            if ctx.opts.tt_cutoffs && u32::from(e.depth) >= depth {
+                let s = score_from_tt(e.score, ply);
+                match e.bound {
+                    Bound::Exact => return Ok(s),
+                    Bound::Lower if s >= beta => return Ok(s),
+                    Bound::Upper if s <= alpha => return Ok(s),
+                    _ => {}
+                }
+            }
+        }
+    }
+
     let mut moves = game.legal_moves();
     if moves.is_empty() {
         return Ok((ctx.control.eval)(game));
     }
-    order(&mut moves);
+    let phase = game.phase;
+    order_full(&mut moves, tt_move, phase, ply, ctx);
 
+    let (alpha0, beta0) = (alpha, beta);
     let maximise = game.team_to_move() == 1;
     let mut best = if maximise { -INF } else { INF };
-    for m in moves {
-        let child = game.push(m);
-        let score = alphabeta(&child, depth - 1, alpha, beta, ply + 1, ctx)?;
+    let mut best_move: Option<Move> = None;
+    for (i, m) in moves.iter().enumerate() {
+        let child = game.push(*m);
+        let score = if ctx.opts.pvs && i > 0 && beta - alpha > 1 {
+            // Null window around the bound this side is trying to improve.
+            if maximise {
+                let s = alphabeta(&child, depth - 1, alpha, alpha + 1, ply + 1, ctx)?;
+                if s > alpha && s < beta {
+                    alphabeta(&child, depth - 1, alpha, beta, ply + 1, ctx)?
+                } else {
+                    s
+                }
+            } else {
+                let s = alphabeta(&child, depth - 1, beta - 1, beta, ply + 1, ctx)?;
+                if s < beta && s > alpha {
+                    alphabeta(&child, depth - 1, alpha, beta, ply + 1, ctx)?
+                } else {
+                    s
+                }
+            }
+        } else {
+            alphabeta(&child, depth - 1, alpha, beta, ply + 1, ctx)?
+        };
+        let improved = if maximise { score > best } else { score < best };
+        if improved {
+            best = score;
+            best_move = Some(*m);
+        }
         if maximise {
-            best = best.max(score);
             alpha = alpha.max(best);
         } else {
-            best = best.min(score);
             beta = beta.min(best);
         }
         if alpha >= beta {
+            if is_quiet(m) && (ctx.opts.killers || ctx.opts.history) {
+                ctx.heur.reward(phase, m, depth, ply, &ctx.opts);
+                if ctx.opts.history {
+                    for q in moves[..i].iter().filter(|q| is_quiet(q)) {
+                        ctx.heur.penalise(phase, q, depth);
+                    }
+                }
+            }
             break;
         }
+    }
+
+    if ctx.opts.tt {
+        // Bounds are in team 1's terms at both node types: failing at or below the original alpha
+        // means the true value is at most `best`; at or above beta, at least `best`.
+        let bound = if best <= alpha0 {
+            Bound::Upper
+        } else if best >= beta0 {
+            Bound::Lower
+        } else {
+            Bound::Exact
+        };
+        // A fail-low node has no trustworthy best move; keep any previous one.
+        let mv = if bound == Bound::Upper && maximise || bound == Bound::Lower && !maximise {
+            0
+        } else {
+            best_move.as_ref().map_or(0, encode_move)
+        };
+        ctx.tt.store(
+            hash,
+            TtEntry { score: score_to_tt(best, ply), depth: depth.min(255) as u8, bound, mv },
+        );
     }
     Ok(best)
 }
@@ -147,16 +579,20 @@ fn quiescence(
     qply: u32,
     ctx: &mut Ctx,
 ) -> Result<i32, Stopped> {
-    ctx.tick()?;
+    ctx.tick(ply)?;
+    ctx.qnodes += 1;
     if let Some(result) = game.result {
         return Ok(terminal_score(result, ply));
     }
     // No pass in this model, so there is no stand-pat: search captures only, else evaluate.
-    let mut captures: MoveList = game.legal_moves().into_iter().filter(is_capture).collect();
-    if captures.is_empty() || qply >= QUIESCENCE_PLIES {
+    if qply >= QUIESCENCE_PLIES {
         return Ok((ctx.control.eval)(game));
     }
-    order(&mut captures);
+    let mut captures: MoveList = game.legal_moves().into_iter().filter(is_capture).collect();
+    if captures.is_empty() {
+        return Ok((ctx.control.eval)(game));
+    }
+    order_captures(&mut captures);
 
     let maximise = game.team_to_move() == 1;
     let mut best = if maximise { -INF } else { INF };
@@ -177,36 +613,65 @@ fn quiescence(
     Ok(best)
 }
 
+struct DepthResult {
+    best: Option<Move>,
+    score: i32,
+    nodes: u64,
+    qnodes: u64,
+    seldepth: i32,
+}
+
 /// Search the root to one fixed depth across `threads` workers. Returns Err if stopped part way,
 /// in which case the caller keeps the previous depth's result.
 fn search_depth(
     game: &Game,
     depth: u32,
-    threads: usize,
     control: &Control,
+    tt: &TranspositionTable,
+    opts: Options,
+    heuristics: &mut [Heuristics],
     root_order: &[Move],
-) -> Result<(Option<Move>, i32, u64), Stopped> {
+) -> Result<DepthResult, Stopped> {
     let maximise = game.team_to_move() == 1;
     let alpha = AtomicI32::new(-INF); // team 1 bound, raised as results arrive
     let beta = AtomicI32::new(INF); // team 2 bound, lowered as results arrive
     let next = AtomicUsize::new(0);
     let best = Mutex::new((if maximise { -INF } else { INF }, None::<Move>));
     let total_nodes = AtomicUsize::new(0);
+    let total_qnodes = AtomicUsize::new(0);
+    let seldepth = AtomicI32::new(0);
     let stopped = AtomicBool::new(false);
 
     std::thread::scope(|scope| {
-        for _ in 0..threads {
-            scope.spawn(|| {
-                let mut ctx = Ctx { nodes: 0, control };
+        for heur in heuristics.iter_mut() {
+            let (alpha, beta, next, best, (total_nodes, total_qnodes), seldepth, stopped) =
+                (&alpha, &beta, &next, &best, (&total_nodes, &total_qnodes), &seldepth, &stopped);
+            scope.spawn(move || {
+                let mut ctx = Ctx { nodes: 0, qnodes: 0, seldepth: 0, control, tt, opts, heur };
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= root_order.len() || stopped.load(Ordering::Relaxed) {
                         break;
                     }
-                    let m = root_order[i].clone();
-                    let child = game.push(m.clone());
+                    let m = root_order[i];
+                    let child = game.push(m);
                     let (a, b) = (alpha.load(Ordering::Relaxed), beta.load(Ordering::Relaxed));
-                    let score = match alphabeta(&child, depth - 1, a, b, 1, &mut ctx) {
+                    // After the first root move, try a null window first (PVS at the root).
+                    let first = i == 0;
+                    let result = if opts.pvs && !first && a > -INF && b < INF {
+                        let (na, nb) = if maximise { (a, a + 1) } else { (b - 1, b) };
+                        match alphabeta(&child, depth - 1, na, nb, 1, &mut ctx) {
+                            Ok(s) if (maximise && s > a) || (!maximise && s < b) => {
+                                let (a, b) =
+                                    (alpha.load(Ordering::Relaxed), beta.load(Ordering::Relaxed));
+                                alphabeta(&child, depth - 1, a, b, 1, &mut ctx)
+                            }
+                            other => other,
+                        }
+                    } else {
+                        alphabeta(&child, depth - 1, a, b, 1, &mut ctx)
+                    };
+                    let score = match result {
                         Ok(s) => s,
                         Err(Stopped) => {
                             stopped.store(true, Ordering::Relaxed);
@@ -227,6 +692,8 @@ fn search_depth(
                     }
                 }
                 total_nodes.fetch_add(ctx.nodes as usize, Ordering::Relaxed);
+                total_qnodes.fetch_add(ctx.qnodes as usize, Ordering::Relaxed);
+                seldepth.fetch_max(ctx.seldepth, Ordering::Relaxed);
             });
         }
     });
@@ -235,18 +702,42 @@ fn search_depth(
         return Err(Stopped);
     }
     let (score, best_move) = best.into_inner().unwrap();
-    Ok((best_move, score, total_nodes.load(Ordering::Relaxed) as u64))
+    Ok(DepthResult {
+        best: best_move,
+        score,
+        nodes: total_nodes.load(Ordering::Relaxed) as u64,
+        qnodes: total_qnodes.load(Ordering::Relaxed) as u64,
+        seldepth: seldepth.load(Ordering::Relaxed),
+    })
 }
 
-/// Iterative deepening up to `max_depth`. Stops early on stop, deadline or a forced mate.
+/// Default table size for `search`, in megabytes.
+pub const DEFAULT_HASH_MB: usize = 16;
+
+/// Iterative deepening up to `max_depth` with default options and a fresh transposition table.
 pub fn search(
     game: &Game,
     max_depth: u32,
     threads: usize,
     control: &Control,
+    on_depth: impl FnMut(&SearchResult),
+) -> SearchResult {
+    let tt = TranspositionTable::new(DEFAULT_HASH_MB);
+    search_with(game, max_depth, threads, control, Options::default(), &tt, on_depth)
+}
+
+/// Iterative deepening up to `max_depth`. Stops early on stop, deadline or a forced mate.
+/// The table may be reused across searches (UCI keeps one per game).
+pub fn search_with(
+    game: &Game,
+    max_depth: u32,
+    threads: usize,
+    control: &Control,
+    opts: Options,
+    tt: &TranspositionTable,
     mut on_depth: impl FnMut(&SearchResult),
 ) -> SearchResult {
-    let mut best = SearchResult { best: None, score: 0, depth: 0, nodes: 0 };
+    let mut best = SearchResult { best: None, score: 0, depth: 0, seldepth: 0, nodes: 0, qnodes: 0 };
     if game.result.is_some() {
         return best;
     }
@@ -254,8 +745,11 @@ pub fn search(
     if root_moves.is_empty() {
         return best;
     }
+    tt.new_search();
     let threads = threads.max(1);
+    let mut heuristics: Vec<Heuristics> = (0..threads).map(|_| Heuristics::new()).collect();
     let mut total_nodes = 0u64;
+    let mut total_qnodes = 0u64;
 
     for depth in 1..=max_depth {
         // Put the previous best move first at each new depth.
@@ -265,21 +759,27 @@ pub fn search(
                 root_moves[..=pos].rotate_right(1);
             }
         }
-        match search_depth(game, depth, threads, control, &root_moves) {
-            Ok((mv, score, nodes)) => {
-                total_nodes += nodes;
+        match search_depth(game, depth, control, tt, opts, &mut heuristics, &root_moves) {
+            Ok(r) => {
+                total_nodes += r.nodes;
+                total_qnodes += r.qnodes;
                 best = SearchResult {
-                    best: mv,
-                    score,
+                    best: r.best,
+                    score: r.score,
                     depth,
+                    seldepth: r.seldepth.max(0) as u32,
                     nodes: total_nodes,
+                    qnodes: total_qnodes,
                 };
                 on_depth(&best);
-                if score.abs() >= MATE - MAX_PLY {
+                if r.score.abs() >= MATE - MAX_PLY {
                     break;
                 }
             }
             Err(Stopped) => break,
+        }
+        for h in &mut heuristics {
+            h.age();
         }
     }
     best
