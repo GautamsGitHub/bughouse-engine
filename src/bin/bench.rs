@@ -43,9 +43,77 @@ fn opts() -> Options {
     Options::parse(&std::env::var("BENCH_OPTS").unwrap_or_default()).expect("BENCH_OPTS")
 }
 
+/// One game: team 1 searches with `opts[0]`, team 2 with `opts[1]`, both with `evaluate` and a
+/// fixed time per move. Returns the result for team 1 (+1, 0, -1) and the plies played.
+fn play_options_game(
+    opening: &Game,
+    opts: [Options; 2],
+    movetime: std::time::Duration,
+    max_plies: usize,
+) -> (i32, usize) {
+    let mut game = opening.clone();
+    let tts = [TranspositionTable::new(DEFAULT_HASH_MB), TranspositionTable::new(DEFAULT_HASH_MB)];
+    for plies in 0..max_plies {
+        if let Some(result) = game.result {
+            return (result.signum(), plies);
+        }
+        let side = usize::from(game.team_to_move() == 2);
+        let stop = AtomicBool::new(false);
+        let control = Control { stop: &stop, deadline: Some(Instant::now() + movetime), eval: &evaluate };
+        let res = search_with(&game, 64, 1, &control, opts[side], &tts[side], |_| {});
+        match res.best {
+            Some(m) => game = game.push(m),
+            None => return (0, plies),
+        }
+    }
+    (0, max_plies)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
+        Some("match") => {
+            // bench match <openings> <games> <movetime-ms> <workers> <max-plies> <optsA> <optsB>
+            let openings = load(&args[2]);
+            let games: usize = args[3].parse().unwrap();
+            let movetime = std::time::Duration::from_millis(args[4].parse().unwrap());
+            let workers: usize = args[5].parse().unwrap();
+            let max_plies: usize = args[6].parse().unwrap();
+            let a = Options::parse(&args[7]).unwrap();
+            let b = Options::parse(&args[8]).unwrap();
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let score = std::sync::Mutex::new((0usize, 0usize, 0usize));
+            std::thread::scope(|scope| {
+                for _ in 0..workers.max(1) {
+                    scope.spawn(|| loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if i >= games {
+                            break;
+                        }
+                        let opening = &openings[(i / 2) % openings.len()];
+                        // A plays team 1 on even games, team 2 on odd games.
+                        let a_team1 = i % 2 == 0;
+                        let opts = if a_team1 { [a, b] } else { [b, a] };
+                        let (r, plies) = play_options_game(opening, opts, movetime, max_plies);
+                        let r_a = if a_team1 { r } else { -r };
+                        let mut s = score.lock().unwrap();
+                        match r_a {
+                            1 => s.0 += 1,
+                            0 => s.1 += 1,
+                            _ => s.2 += 1,
+                        }
+                        println!("game {i}: A {} in {plies} plies (W {} D {} L {})",
+                            ["loses", "draws", "wins"][(r_a + 1) as usize], s.0, s.1, s.2);
+                        let _ = io::stdout().flush();
+                    });
+                }
+            });
+            let (w, d, l) = score.into_inner().unwrap();
+            let n = (w + d + l) as f64;
+            let p = (w as f64 + 0.5 * d as f64) / n;
+            println!("A {} vs B {}: W {w} D {d} L {l}, score {p:.3}, Elo {:+.0}",
+                args[7], args[8], -400.0 * (1.0 / p - 1.0).log10());
+        }
         Some("gen") => {
             let count: usize = args[2].parse().unwrap();
             let mut rng = Lcg(args[3].parse().unwrap());

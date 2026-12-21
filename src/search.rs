@@ -17,13 +17,14 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering}
 use std::sync::Mutex;
 use std::time::Instant;
 
-use shakmaty::{Move, MoveList, Role};
+use shakmaty::{Move, MoveList, Position, Role};
 
 use crate::game::{Game, MATE};
 
 const INF: i32 = 1_000_000_000;
 const MAX_PLY: i32 = 200;
 const QUIESCENCE_PLIES: u32 = 4;
+const LMR_MIN_INDEX: usize = 4;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Stopped;
@@ -52,18 +53,20 @@ pub struct Options {
     pub pvs: bool,
     /// Order root moves by the previous iteration's subtree sizes.
     pub root_order: bool,
+    /// Late move reductions for quiet moves. Off by default: it changes fixed-depth results.
+    pub lmr: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { tt: true, tt_cutoffs: true, killers: true, history: true, pvs: true, root_order: true }
+        Options { tt: true, tt_cutoffs: true, killers: true, history: true, pvs: true, root_order: true, lmr: false }
     }
 }
 
 impl Options {
     /// Plain alpha-beta, as before the TT and ordering heuristics.
     pub fn plain() -> Self {
-        Options { tt: false, tt_cutoffs: false, killers: false, history: false, pvs: false, root_order: false }
+        Options { tt: false, tt_cutoffs: false, killers: false, history: false, pvs: false, root_order: false, lmr: false }
     }
 
     /// Parse a comma-separated list such as "notr,nopvs" or "plain" on top of the defaults.
@@ -85,6 +88,8 @@ impl Options {
                 "nopvs" => o.pvs = false,
                 "rootorder" => o.root_order = true,
                 "norootorder" => o.root_order = false,
+                "lmr" => o.lmr = true,
+                "nolmr" => o.lmr = false,
                 other => return Err(format!("unknown search option {other}")),
             }
         }
@@ -208,13 +213,9 @@ impl TranspositionTable {
             || old_hash == hash
             || old_gen != age
             || entry.depth >= old_depth;
-        let slot = if replace_first {
-            // Keep the TT move if the new store has none for the same position.
-            first
-        } else {
-            second
-        };
+        let slot = if replace_first { first } else { second };
         let mut data = data;
+        // Keep the old TT move if the new store has none for the same position.
         if entry.mv == 0 {
             let prev = slot.data.load(Ordering::Relaxed);
             if slot.check.load(Ordering::Relaxed) ^ prev == hash {
@@ -510,10 +511,37 @@ fn alphabeta(
 
     let (alpha0, beta0) = (alpha, beta);
     let maximise = game.team_to_move() == 1;
+    let mover_board = game.seat_to_move().0;
     let mut best = if maximise { -INF } else { INF };
     let mut best_move: Option<Move> = None;
     for (i, m) in moves.iter().enumerate() {
         let child = game.push(*m);
+        // Late move reduction (optional): a late quiet move that does not give check is first
+        // searched one ply shallower with a null window, and searched in full only if it beats
+        // the bound.
+        if ctx.opts.lmr
+            && depth >= 3
+            && i >= LMR_MIN_INDEX
+            && is_quiet(m)
+            && encode_move(m) != tt_move
+            && !child.boards[mover_board].is_check()
+        {
+            let s = if maximise {
+                alphabeta(&child, depth - 2, alpha, alpha + 1, ply + 1, ctx)?
+            } else {
+                alphabeta(&child, depth - 2, beta - 1, beta, ply + 1, ctx)?
+            };
+            let beats = if maximise { s > alpha } else { s < beta };
+            if !beats {
+                // Fails to improve on the bound. Fold it into `best` so a fail-low bound stays
+                // an upper bound on what was seen.
+                if if maximise { s > best } else { s < best } {
+                    best = s;
+                    best_move = Some(*m);
+                }
+                continue;
+            }
+        }
         let score = if ctx.opts.pvs && i > 0 && beta - alpha > 1 {
             // Null window around the bound this side is trying to improve.
             if maximise {
