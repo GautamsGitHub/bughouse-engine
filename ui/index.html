@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Bughouse vs engine</title>
+<link rel="stylesheet" href="/pieces.css">
+<style>
+  :root {
+    --bg: #161512; --panel: #262421; --panel2: #302e2c; --text: #bababa; --bright: #e8e6e3;
+    --muted: #8b8984; --accent: #3692e7; --good: #629924; --warn: #d59120; --bad: #cc3333;
+    --light: #f0d9b5; --dark: #b58863; --sq: min(5.2vw, 8.4vh);
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 "Noto Sans", system-ui, sans-serif; }
+  header { display: flex; align-items: center; gap: 16px; padding: 8px 16px; background: var(--panel); border-bottom: 1px solid #000; }
+  header h1 { margin: 0; font-size: 18px; color: var(--bright); font-weight: 600; }
+  .order { display: flex; gap: 4px; margin-left: auto; }
+  .chip { padding: 3px 9px; border-radius: 3px; background: var(--panel2); color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .chip.you { border-bottom: 2px solid var(--accent); }
+  .chip.eng { border-bottom: 2px solid #777; }
+  .chip.now { background: var(--accent); color: #fff; }
+  main { display: flex; gap: 18px; padding: 14px 16px; align-items: flex-start; justify-content: center; }
+  .boardcol { display: flex; flex-direction: column; gap: 4px; transition: opacity .2s; }
+  .boardcol.idle { opacity: .72; }
+  .player { display: flex; justify-content: space-between; align-items: center; height: 24px; padding: 0 4px; }
+  .player .name { color: var(--bright); font-weight: 600; }
+  .player .tag { font-size: 12px; color: var(--muted); }
+  .player.turn .name::before { content: "●"; color: var(--good); margin-right: 6px; }
+  .pocket { display: flex; gap: 2px; height: calc(var(--sq) * .9); background: var(--panel); border-radius: 3px; padding: 0 4px; }
+  .pocket .slot { position: relative; width: calc(var(--sq) * .9); height: 100%; }
+  .pocket .slot piece { opacity: 1; }
+  .pocket .slot.empty piece { opacity: .12; }
+  .pocket .slot.usable { cursor: pointer; }
+  .pocket .slot.usable:hover { background: rgba(255,255,255,.07); }
+  .pocket .slot.sel { background: rgba(20,85,30,.5); }
+  .pocket .count { position: absolute; right: 0; bottom: 0; background: var(--bad); color: #fff; font-size: 11px; font-weight: 700;
+                   border-radius: 7px; min-width: 15px; text-align: center; padding: 0 3px; line-height: 15px; }
+  .boardwrap { position: relative; }
+  .boardname { position: absolute; top: -2px; left: -22px; font-weight: 700; color: var(--muted); }
+  .board { display: grid; grid-template-columns: repeat(8, var(--sq)); grid-template-rows: repeat(8, var(--sq));
+           box-shadow: 0 2px 8px rgba(0,0,0,.6); user-select: none; touch-action: none; }
+  .boardcol.active .board { outline: 3px solid var(--accent); outline-offset: 2px; }
+  .sq { position: relative; }
+  .sq.l { background: var(--light); } .sq.d { background: var(--dark); }
+  .sq.last { background-color: rgba(155,199,0,.41); background-blend-mode: multiply; }
+  .sq.l.last { background: #cdd26a; } .sq.d.last { background: #aaa23a; }
+  .sq.sel { background: #829769 !important; }
+  .sq.target::after { content: ""; position: absolute; left: 36%; top: 36%; width: 28%; height: 28%; border-radius: 50%; background: rgba(20,85,30,.5); }
+  .sq.target.occ::after { left: 0; top: 0; width: 100%; height: 100%; border-radius: 0; background: radial-gradient(transparent 0%, transparent 79%, rgba(20,85,0,.4) 80%); }
+  .sq.check { background: radial-gradient(ellipse at center, red 0%, #e70000 25%, rgba(169,0,0,0) 89%, rgba(158,0,0,0) 100%) !important; }
+  .sq.mine { cursor: pointer; }
+  .sq .coord { position: absolute; font-size: 10px; font-weight: 700; pointer-events: none; }
+  .sq .coord.f { right: 2px; bottom: 0; } .sq .coord.r { left: 2px; top: 0; }
+  .sq.l .coord { color: var(--dark); } .sq.d .coord { color: var(--light); }
+  piece { display: block; position: absolute; inset: 0; background-size: cover; pointer-events: none; }
+  .ghost { position: fixed; width: var(--sq); height: var(--sq); pointer-events: none; z-index: 10; }
+  .ghost piece { position: static; width: 100%; height: 100%; }
+
+  aside { width: 330px; display: flex; flex-direction: column; gap: 10px; }
+  .card { background: var(--panel); border-radius: 4px; padding: 10px 12px; }
+  .card h2 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); font-weight: 600; }
+  .status { font-size: 16px; color: var(--bright); }
+  .msg { color: var(--warn); min-height: 18px; font-size: 13px; }
+  .result { font-size: 20px; color: var(--bright); font-weight: 700; }
+  button { background: var(--panel2); color: var(--bright); border: 1px solid #444; border-radius: 3px; padding: 7px 10px; cursor: pointer; font: inherit; }
+  button:hover:not(:disabled) { background: #3a3835; }
+  button:disabled { opacity: .4; cursor: default; }
+  button.primary { background: var(--good); border-color: #4d7a1b; font-size: 17px; font-weight: 700; width: 100%; padding: 11px; }
+  button.primary:hover:not(:disabled) { background: #70ad2a; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; }
+  .meter { height: 12px; background: var(--panel2); border-radius: 6px; overflow: hidden; margin: 6px 0 4px; }
+  .meter > div { height: 100%; transition: width .3s, background .3s; }
+  .stablabel { display: flex; justify-content: space-between; font-size: 13px; }
+  .stablabel b { color: var(--bright); text-transform: capitalize; }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; font-size: 13px; margin-top: 8px; }
+  .kv span:nth-child(odd) { color: var(--muted); }
+  .kv span:nth-child(even) { color: var(--bright); font-variant-numeric: tabular-nums; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+  th { text-align: left; color: var(--muted); font-weight: 600; padding: 2px 4px; }
+  td { padding: 2px 4px; border-top: 1px solid #333; }
+  td.changed { color: var(--warn); font-weight: 700; }
+  .depths { max-height: 210px; overflow-y: auto; }
+  .moves { max-height: 220px; overflow-y: auto; font-size: 13px; }
+  .moves .cyc { display: grid; grid-template-columns: 28px repeat(4, 1fr); padding: 1px 0; }
+  .moves .n { color: var(--muted); }
+  .moves .m small { color: var(--muted); margin-right: 3px; }
+  .moves .m.you { color: #8fc0f0; }
+  .hint { font-size: 12px; color: var(--muted); }
+  .promo { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: none; align-items: center; justify-content: center; z-index: 20; }
+  .promo.show { display: flex; }
+  .promo .cg-wrap { display: flex; gap: 6px; background: var(--panel); padding: 10px; border-radius: 6px; }
+  .promo .opt { position: relative; width: 64px; height: 64px; cursor: pointer; border-radius: 4px; }
+  .promo .opt:hover { background: rgba(255,255,255,.12); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Bughouse vs engine</h1>
+  <span class="hint" id="teamline"></span>
+  <div class="order" id="order"></div>
+</header>
+<main>
+  <div class="boardcol" id="col0"></div>
+  <div class="boardcol" id="col1"></div>
+  <aside>
+    <div class="card">
+      <div class="status" id="status"></div>
+      <div class="msg" id="msg"></div>
+    </div>
+    <div class="card" id="enginecard">
+      <h2>Engine</h2>
+      <div id="engineidle" class="hint">The engine thinks on its turn and moves when you click.</div>
+      <div id="enginebusy" style="display:none">
+        <div class="stablabel"><span>Stability: <b id="stablabel">–</b></span><span id="stabval"></span></div>
+        <div class="meter"><div id="meterbar"></div></div>
+        <div class="hint" id="stabexplain"></div>
+        <div class="kv">
+          <span>Best move</span><span id="kbest">–</span>
+          <span>Eval (yours)</span><span id="keval">–</span>
+          <span>Depth</span><span id="kdepth">–</span>
+          <span>Thinking</span><span id="ktime">–</span>
+          <span>Next depth</span><span id="knext">–</span>
+        </div>
+        <div style="margin-top:10px"><button class="primary" id="gobtn">Move now <small>(space)</small></button></div>
+        <div class="depths" style="margin-top:8px"><table><thead><tr><th>d</th><th>move</th><th>eval</th><th>time</th><th>nodes</th></tr></thead><tbody id="depths"></tbody></table></div>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Moves <span class="hint">(A/B = White, a/b = Black)</span></h2>
+      <div class="moves" id="moves"></div>
+    </div>
+    <div class="card">
+      <h2>Game</h2>
+      <div class="row">
+        <button id="undo">Take back</button>
+        <button id="new1">New: A-White + B-Black</button>
+        <button id="new2">New: B-White + A-Black</button>
+      </div>
+    </div>
+  </aside>
+</main>
+<div class="promo" id="promo"><div class="cg-wrap" id="promoopts"></div></div>
+
+<script>
+const ROLE = { p: "pawn", n: "knight", b: "bishop", r: "rook", q: "queen", k: "king" };
+const POCKET_ORDER = ["p", "n", "b", "r", "q"];
+const SEATS = [[0, "white"], [1, "white"], [1, "black"], [0, "black"]];
+const teamOf = (b, c) => ((b === 0 && c === "white") || (b === 1 && c === "black")) ? 1 : 2;
+
+let S = null;          // last server state
+let sel = null;        // {board, from} or {board, drop: role}
+let pendingPromo = null;
+let busy = false;
+
+async function api(path) {
+  busy = true;
+  try {
+    const r = await fetch(path, { cache: "no-store" });
+    S = await r.json();
+  } finally { busy = false; }
+  render();
+}
+
+function parseFen(fen) {
+  const [placement, , ] = fen.split(" ");
+  let board = placement, pocket = "";
+  const m = placement.match(/^(.*)\[(.*)\]$/);
+  if (m) { board = m[1]; pocket = m[2]; }
+  board = board.replace(/~/g, "");
+  const pieces = {};
+  board.split("/").forEach((row, i) => {
+    const rank = 8 - i; let file = 0;
+    for (const ch of row) {
+      if (/\d/.test(ch)) { file += +ch; continue; }
+      const sq = "abcdefgh"[file] + rank;
+      pieces[sq] = { role: ch.toLowerCase(), color: ch === ch.toUpperCase() ? "white" : "black" };
+      file++;
+    }
+  });
+  const pockets = { white: {}, black: {} };
+  for (const ch of pocket) {
+    const c = ch === ch.toUpperCase() ? "white" : "black", r = ch.toLowerCase();
+    pockets[c][r] = (pockets[c][r] || 0) + 1;
+  }
+  return { pieces, pockets };
+}
+
+// My seat on board b: team 1 holds A-White and B-Black.
+const myColor = b => (S.team === 1) === (b === 0) ? "white" : "black";
+const other = c => c === "white" ? "black" : "white";
+
+function legalOn(board) { return (S.userTurn && S.toMove.board === board) ? S.legal : []; }
+function targetsFor(s) {
+  if (!s) return new Set();
+  const L = legalOn(s.board), out = new Set();
+  for (const m of L) {
+    if (s.drop) { if (m[1] === "@" && m[0].toLowerCase() === s.drop) out.add(m.slice(2, 4)); }
+    else if (m[1] !== "@" && m.slice(0, 2) === s.from) out.add(m.slice(2, 4));
+  }
+  return out;
+}
+
+function el(tag, cls, html) { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; }
+function pieceEl(role, color) { return el("piece", ROLE[role] + " " + color); }
+
+function render() {
+  if (!S) return;
+  const seatIdx = SEATS.findIndex(([b, c]) => b === S.toMove.board && c === S.toMove.color);
+  // Fixed order strip.
+  const order = document.getElementById("order"); order.innerHTML = "";
+  SEATS.forEach(([b, c], i) => {
+    const you = teamOf(b, c) === S.team;
+    const chip = el("span", "chip " + (you ? "you" : "eng") + (i === seatIdx && !S.result ? " now" : ""),
+      `${"AB"[b]}-${c === "white" ? "White" : "Black"} · ${you ? "You" : "Engine"}`);
+    order.appendChild(chip);
+  });
+  document.getElementById("teamline").textContent =
+    `You: ${S.team === 1 ? "A-White + B-Black" : "B-White + A-Black"}`;
+
+  for (const b of [0, 1]) renderBoard(b);
+
+  // Status.
+  const st = document.getElementById("status");
+  if (S.result) st.innerHTML = `<span class="result">${S.result}</span>`;
+  else if (S.userTurn) st.textContent = `Your move on board ${"AB"[S.toMove.board]} (${S.toMove.color}). Take your time.`;
+  else st.textContent = `Engine to move on board ${"AB"[S.toMove.board]} (${S.toMove.color}).`;
+  document.getElementById("msg").textContent = S.message || "";
+
+  renderEngine();
+  renderMoves();
+}
+
+function renderBoard(b) {
+  const col = document.getElementById("col" + b); col.innerHTML = "";
+  const me = myColor(b), opp = other(me);
+  const { pieces, pockets } = parseFen(S.boards[b].fen);
+  const active = !S.result && S.toMove.board === b;
+  col.className = "boardcol" + (active ? " active" : " idle");
+
+  const player = (color) => {
+    const you = color === me;
+    const turn = active && S.toMove.color === color;
+    const p = el("div", "player" + (turn ? " turn" : ""));
+    p.appendChild(el("span", "name", you ? "You" : "Engine"));
+    p.appendChild(el("span", "tag", `Board ${"AB"[b]} · ${color}`));
+    return p;
+  };
+  const pocket = (color) => {
+    const div = el("div", "pocket cg-wrap");
+    const usable = color === me && active && S.userTurn;
+    for (const r of POCKET_ORDER) {
+      const n = pockets[color][r] || 0;
+      const slot = el("div", "slot" + (n ? "" : " empty") + (usable && n ? " usable" : "") +
+                      (sel && sel.board === b && sel.drop === r && color === me ? " sel" : ""));
+      slot.appendChild(pieceEl(r, color));
+      if (n > 1) slot.appendChild(el("span", "count", n));
+      if (usable && n) slot.addEventListener("pointerdown", e => startDrag(e, { board: b, drop: r }, r, color));
+      div.appendChild(slot);
+    }
+    return div;
+  };
+
+  col.appendChild(player(opp));
+  col.appendChild(pocket(opp));
+  const wrap = el("div", "boardwrap");
+  wrap.appendChild(el("span", "boardname", "AB"[b]));
+  const board = el("div", "board cg-wrap"); board.dataset.board = b;
+  const flip = me === "black";
+  const last = S.boards[b].last;
+  const lastSq = last ? (last[1] === "@" ? [last.slice(2, 4)] : [last.slice(0, 2), last.slice(2, 4)]) : [];
+  const targets = sel && sel.board === b ? targetsFor(sel) : new Set();
+  const myMoves = legalOn(b);
+  for (let row = 0; row < 8; row++) for (let colI = 0; colI < 8; colI++) {
+    const file = flip ? 7 - colI : colI, rank = flip ? row + 1 : 8 - row;
+    const sq = "abcdefgh"[file] + rank;
+    const light = (file + rank) % 2 === 1;
+    const p = pieces[sq];
+    let cls = "sq " + (light ? "l" : "d");
+    if (lastSq.includes(sq)) cls += " last";
+    if (sel && sel.board === b && sel.from === sq) cls += " sel";
+    if (targets.has(sq)) cls += " target" + (p ? " occ" : "");
+    if (p && p.role === "k" && S.boards[b].check && p.color === S.boards[b].fen.split(" ")[1].replace("w", "white").replace("b", "black")) cls += " check";
+    const mine = p && p.color === me && myMoves.some(m => m.slice(0, 2) === sq);
+    if (mine) cls += " mine";
+    const d = el("div", cls); d.dataset.sq = sq; d.dataset.board = b;
+    if (p) d.appendChild(pieceEl(p.role, p.color));
+    if (row === 7) d.appendChild(el("span", "coord f", "abcdefgh"[file]));
+    if (colI === 0) d.appendChild(el("span", "coord r", rank));
+    d.addEventListener("pointerdown", e => onSquareDown(e, b, sq, p, mine));
+    board.appendChild(d);
+  }
+  wrap.appendChild(board);
+  col.appendChild(wrap);
+  col.appendChild(pocket(me));
+  col.appendChild(player(me));
+}
+
+// ---- interaction: click-click or drag, for moves and drops ----
+let drag = null;
+function onSquareDown(e, b, sq, p, mine) {
+  if (sel && sel.board === b && targetsFor(sel).has(sq)) { tryMove(sel, sq); return; }
+  if (mine) { startDrag(e, { board: b, from: sq }, p.role, p.color); return; }
+  sel = null; render();
+}
+function startDrag(e, s, role, color) {
+  e.preventDefault();
+  sel = s; render();
+  const g = el("div", "ghost cg-wrap"); g.appendChild(pieceEl(role, color));
+  document.body.appendChild(g);
+  drag = { ghost: g, s, moved: false, x: e.clientX, y: e.clientY };
+  moveGhost(e);
+}
+function moveGhost(e) {
+  if (!drag) return;
+  const r = drag.ghost.getBoundingClientRect();
+  drag.ghost.style.left = (e.clientX - r.width / 2) + "px";
+  drag.ghost.style.top = (e.clientY - r.height / 2) + "px";
+  if (Math.abs(e.clientX - drag.x) + Math.abs(e.clientY - drag.y) > 4) drag.moved = true;
+}
+window.addEventListener("pointermove", moveGhost);
+window.addEventListener("pointerup", e => {
+  if (!drag) return;
+  const d = drag; drag = null; d.ghost.remove();
+  if (!d.moved) return;   // a click: keep the selection for click-click
+  const under = document.elementFromPoint(e.clientX, e.clientY);
+  const sqEl = under && under.closest(".sq");
+  if (sqEl && +sqEl.dataset.board === d.s.board && targetsFor(d.s).has(sqEl.dataset.sq)) tryMove(d.s, sqEl.dataset.sq);
+  else { sel = null; render(); }
+});
+
+function tryMove(s, to) {
+  const L = legalOn(s.board);
+  let cands;
+  if (s.drop) cands = L.filter(m => m[1] === "@" && m[0].toLowerCase() === s.drop && m.slice(2, 4) === to);
+  else cands = L.filter(m => m[1] !== "@" && m.slice(0, 2) === s.from && m.slice(2, 4) === to);
+  sel = null;
+  if (cands.length === 1) return api("/move?uci=" + encodeURIComponent(cands[0]));
+  if (cands.length > 1) return askPromo(cands, myColor(s.board));
+  render();
+}
+function askPromo(cands, color) {
+  const box = document.getElementById("promoopts"); box.innerHTML = "";
+  for (const r of ["q", "n", "r", "b"]) {
+    const m = cands.find(c => c[4] === r); if (!m) continue;
+    const o = el("div", "opt"); o.appendChild(pieceEl(r, color));
+    o.onclick = () => { document.getElementById("promo").classList.remove("show"); api("/move?uci=" + encodeURIComponent(m)); };
+    box.appendChild(o);
+  }
+  document.getElementById("promo").classList.add("show");
+}
+document.getElementById("promo").addEventListener("click", e => {
+  if (e.target.id === "promo") { e.currentTarget.classList.remove("show"); render(); }
+});
+
+// ---- engine panel ----
+function fmtMs(ms) { return ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(ms < 10000 ? 1 : 0) + " s"; }
+function fmtNodes(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(0) + "k" : n; }
+function renderEngine() {
+  const E = S.engine, busyEl = document.getElementById("enginebusy");
+  const on = E.thinking && !S.result;
+  busyEl.style.display = on ? "" : "none";
+  document.getElementById("engineidle").style.display = on ? "none" : "";
+  document.getElementById("gobtn").disabled = !on;
+  if (!on) return;
+  const H = E.history, last = H[H.length - 1], st = E.stability;
+  const color = st.label === "stable" ? "var(--good)" : st.label === "settling" ? "var(--warn)" : "var(--bad)";
+  document.getElementById("stablabel").textContent = st.label;
+  document.getElementById("stablabel").style.color = color;
+  document.getElementById("stabval").textContent = st.value + "/100";
+  const bar = document.getElementById("meterbar"); bar.style.width = st.value + "%"; bar.style.background = color;
+  document.getElementById("stabexplain").textContent = last
+    ? `Same best move for ${st.streak} depth${st.streak === 1 ? "" : "s"}; eval moved ${(st.swing / 100).toFixed(2)} over the last 3.`
+    : "Waiting for the first depth…";
+  document.getElementById("kbest").textContent = last ? last.san : "–";
+  document.getElementById("keval").textContent = last ? last.score : "–";
+  document.getElementById("kdepth").textContent = last ? `${last.depth} (sel ${last.seldepth})` : "–";
+  document.getElementById("ktime").textContent = fmtMs(E.elapsedMs);
+  // Each depth costs about 3x the previous one.
+  if (H.length >= 2) {
+    const lastIter = last.ms - H[H.length - 2].ms;
+    const eta = last.ms + lastIter * 3;
+    document.getElementById("knext").textContent = `d${last.depth + 1} ≈ ${fmtMs(Math.max(eta - E.elapsedMs, 0))} more`;
+  } else document.getElementById("knext").textContent = "–";
+  const tb = document.getElementById("depths"); tb.innerHTML = "";
+  [...H].reverse().forEach((d, i, arr) => {
+    const prev = arr[i + 1];
+    const tr = el("tr");
+    tr.innerHTML = `<td>${d.depth}</td><td class="${prev && prev.best !== d.best ? "changed" : ""}">${d.san}</td><td>${d.score}</td><td>${fmtMs(d.ms)}</td><td>${fmtNodes(d.nodes)}</td>`;
+    tb.appendChild(tr);
+  });
+}
+
+function renderMoves() {
+  const box = document.getElementById("moves"); box.innerHTML = "";
+  for (let i = 0; i < S.log.length; i += 4) {
+    const row = el("div", "cyc"); row.appendChild(el("span", "n", (i / 4 + 1) + "."));
+    for (let j = i; j < i + 4; j++) {
+      const m = S.log[j]; if (!m) { row.appendChild(el("span")); continue; }
+      const [b, c] = SEATS[j % 4];
+      row.appendChild(el("span", "m" + (teamOf(b, c) === S.team ? " you" : ""), `<small>${m.seat}</small>${m.san}`));
+    }
+    box.appendChild(row);
+  }
+  box.scrollTop = box.scrollHeight;
+}
+
+document.getElementById("gobtn").onclick = () => api("/go");
+document.getElementById("undo").onclick = () => { sel = null; api("/undo"); };
+document.getElementById("new1").onclick = () => { if (confirm("Start a new game as A-White + B-Black?")) { sel = null; api("/new?team=1"); } };
+document.getElementById("new2").onclick = () => { if (confirm("Start a new game as B-White + A-Black?")) { sel = null; api("/new?team=2"); } };
+window.addEventListener("keydown", e => {
+  if (e.code === "Space" && S && S.engine.thinking && !S.result) { e.preventDefault(); api("/go"); }
+  if (e.code === "Escape") { sel = null; render(); }
+});
+
+// Poll while the engine is thinking (cheap: one small JSON per 400 ms).
+setInterval(() => { if (!busy && !drag && S && S.engine.thinking && !S.result) api("/state"); }, 400);
+api("/state");
+</script>
+</body>
+</html>
