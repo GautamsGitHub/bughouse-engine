@@ -2,6 +2,7 @@
 //!   bench gen <count> <seed> <max_ply>            write positions "fenA | fenB" to stdout
 //!   bench movegen <file> <reps>                    legal-move generation throughput
 //!   bench search <file> <depth> <threads>          search nodes/sec over positions
+//!   bench detail <file> <depth> <threads>          per-position best move, score, nodes, time
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -108,6 +109,37 @@ fn main() {
                 nodes as f64 / secs
             );
         }
-        _ => eprintln!("usage: bench gen|movegen|search ..."),
+        Some("detail") => {
+            let games = load(&args[2]);
+            let depth: u32 = args[3].parse().unwrap();
+            let threads: usize = args[4].parse().unwrap();
+            let stop = AtomicBool::new(false);
+            let control = Control { stop: &stop, deadline: None, eval: &evaluate };
+            let mut nodes = 0u64;
+            let start = Instant::now();
+            for (i, g) in games.iter().enumerate() {
+                let t = Instant::now();
+                let res = search(g, depth, threads, &control, |_| {});
+                nodes += res.nodes;
+                let mv = res
+                    .best
+                    .as_ref()
+                    .map(|m| m.to_uci(shakmaty::CastlingMode::Standard).to_string())
+                    .unwrap_or_else(|| "-".into());
+                println!(
+                    "{i:3} {mv:8} {:7} {:10} {:8.3}",
+                    res.score,
+                    res.nodes,
+                    t.elapsed().as_secs_f64()
+                );
+            }
+            println!(
+                "total depth {depth} threads {threads}: {} positions, {} nodes, {:.3} s",
+                games.len(),
+                nodes,
+                start.elapsed().as_secs_f64()
+            );
+        }
+        _ => eprintln!("usage: bench gen|movegen|search|detail ..."),
     }
 }
