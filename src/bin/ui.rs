@@ -398,9 +398,15 @@ fn state_json(st: &State) -> String {
     let elapsed = st.thinking.as_ref().map_or(0, |t| t.started.elapsed().as_millis());
 
     format!(
-        "{{\"team\":{},\"toMove\":{{\"board\":{},\"color\":\"{}\"}},\"userTurn\":{},\"boards\":[{}],\"legal\":[{}],\"log\":[{}],\"result\":{},\"message\":\"{}\",\
+        "{{\"team\":{},\"seats\":[{}],\"toMove\":{{\"board\":{},\"color\":\"{}\"}},\"userTurn\":{},\"boards\":[{}],\"legal\":[{}],\"log\":[{}],\"result\":{},\"message\":\"{}\",\
 \"engine\":{{\"thinking\":{},\"elapsedMs\":{},\"history\":[{}],\"stability\":{{\"streak\":{},\"swing\":{},\"value\":{},\"label\":\"{}\"}}}}}}",
         st.team,
+        g.order
+            .seats()
+            .iter()
+            .map(|&(b, c)| format!("[{b},\"{}\"]", if c == Color::White { "white" } else { "black" }))
+            .collect::<Vec<_>>()
+            .join(","),
         to_board,
         if to_color == Color::White { "white" } else { "black" },
         user_turn,
