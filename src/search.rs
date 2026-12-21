@@ -81,6 +81,12 @@ pub struct Options {
     /// Under the fixed order, the other parity leaves A-White's and B-Black's last moves
     /// unanswered for three plies, which biases the search against team 1.
     pub parity: bool,
+    /// Stand-pat modes: at a main-search leaf, each board's next seat must get a move (its reply
+    /// to the last main-search move on that board) before anyone may stand pat. Until then a seat
+    /// passes instead of standing pat; a seat that is not its board's reply only passes (or
+    /// recaptures). Under the fixed order one of the last two main-search moves is always team 1's
+    /// and its reply would otherwise sit two or three plies into quiescence.
+    pub qreply: bool,
 }
 
 /// How quiescence treats the side to move's option of not capturing.
@@ -112,6 +118,7 @@ impl Default for Options {
             qsee: false,
             qevasion: false,
             parity: false,
+            qreply: false,
         }
     }
 }
@@ -134,6 +141,7 @@ impl Options {
             qsee: Options::default().qsee,
             qevasion: Options::default().qevasion,
             parity: Options::default().parity,
+            qreply: Options::default().qreply,
         }
     }
 
@@ -171,6 +179,8 @@ impl Options {
                 "noqevasion" => o.qevasion = false,
                 "parity" => o.parity = true,
                 "noparity" => o.parity = false,
+                "qreply" => o.qreply = true,
+                "noqreply" => o.qreply = false,
                 other => return Err(format!("unknown search option {other}")),
             }
         }
@@ -571,7 +581,9 @@ fn alphabeta(
         return if ctx.opts.qmode == QMode::Forced {
             quiescence(game, alpha, beta, ply, 0, ctx)
         } else {
-            quiescence_sp(game, alpha, beta, ply, 0, ctx)
+            // Both boards' next seats still owe a reply to the main search's last moves.
+            let pending = if ctx.opts.qreply { 0b11 } else { 0 };
+            quiescence_sp(game, alpha, beta, ply, 0, pending, ctx)
         };
     }
 
@@ -759,6 +771,7 @@ fn quiescence_sp(
     mut beta: i32,
     ply: i32,
     qply: u32,
+    pending: u8,
     ctx: &mut Ctx,
 ) -> Result<i32, Stopped> {
     ctx.tick(ply)?;
@@ -771,6 +784,9 @@ fn quiescence_sp(
     }
     let maximise = game.team_to_move() == 1;
     let (idx, _) = game.seat_to_move();
+    // `qreply`: boards whose next seat has not moved yet in quiescence. This seat clears its own.
+    let is_reply = pending & (1 << idx) != 0;
+    let child_pending = pending & !(1 << idx);
     if ctx.opts.qevasion && game.boards[idx].is_check() {
         // In check: no stand-pat or pass; every evasion (drops included) is searched, so
         // quiescence sees mates.
@@ -779,7 +795,7 @@ fn quiescence_sp(
         let mut best = if maximise { -INF } else { INF };
         for m in moves {
             let child = game.push(m);
-            let score = quiescence_sp(&child, alpha, beta, ply + 1, qply + 1, ctx)?;
+            let score = quiescence_sp(&child, alpha, beta, ply + 1, qply + 1, child_pending, ctx)?;
             if maximise {
                 best = best.max(score);
                 alpha = alpha.max(best);
@@ -794,11 +810,13 @@ fn quiescence_sp(
         return Ok(best);
     }
     // Standing pat here would drop the pending recapture on the other board: pass instead.
-    let must_pass = ctx.opts.qmode == QMode::Pass && game.capture_pending[1 - idx];
+    let reply_owed = child_pending != 0;
+    let must_pass = reply_owed || (ctx.opts.qmode == QMode::Pass && game.capture_pending[1 - idx]);
     let mut static_eval = None;
     if must_pass {
-        // The pending recapture belongs to the side to move on the other board. If that is this
-        // seat's partner, passing can only help this team, so the static score is still a bound.
+        // The pending recapture (or `qreply` reply) belongs to the side to move on the other
+        // board. If that is this seat's partner, passing can only help this team, so the static
+        // score is still a bound.
         let other = 1 - idx;
         let responder = crate::game::team_of(other, game.boards[other].turn());
         if responder == game.team_to_move() {
@@ -810,7 +828,7 @@ fn quiescence_sp(
     }
     let stand = if must_pass {
         match game.pass() {
-            Some(child) => quiescence_sp(&child, alpha, beta, ply + 1, qply + 1, ctx)?,
+            Some(child) => quiescence_sp(&child, alpha, beta, ply + 1, qply + 1, child_pending, ctx)?,
             None => ctx.static_eval(game),
         }
     } else {
@@ -834,6 +852,11 @@ fn quiescence_sp(
     // Lite: while the other board waits for its recapture, only a recapture on this board is
     // searched here besides the pass.
     if must_pass && ctx.opts.qlite && !game.capture_pending[idx] {
+        return Ok(best);
+    }
+    // `qreply`: a seat that only stands between the other board and its reply passes, unless it
+    // has a recapture to make.
+    if reply_owed && !is_reply && !game.capture_pending[idx] {
         return Ok(best);
     }
     let mut captures: MoveList = game.legal_moves().into_iter().filter(is_capture).collect();
@@ -863,7 +886,7 @@ fn quiescence_sp(
             }
         }
         let child = game.push(m);
-        let score = quiescence_sp(&child, alpha, beta, ply + 1, qply + 1, ctx)?;
+        let score = quiescence_sp(&child, alpha, beta, ply + 1, qply + 1, child_pending, ctx)?;
         if maximise {
             best = best.max(score);
             alpha = alpha.max(best);

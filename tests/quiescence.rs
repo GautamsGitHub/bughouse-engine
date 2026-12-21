@@ -99,3 +99,16 @@ fn stand_pat_modes_find_mate_in_one() {
         assert_eq!(mv, "d1d8", "{opts}");
     }
 }
+
+#[test]
+fn qreply_answers_team1_moves_at_the_horizon() {
+    // Same trap as above. At depth 1 and 2 the leaf comes before A-Black has moved, so classic
+    // stand-pat never sees exd5; `qreply` makes board A's next seat move before anyone stands pat.
+    let g = Game::from_fens("4k3/8/4p3/3p4/8/8/8/3QK3[] w - - 0 1", START).unwrap();
+    for depth in [1, 2] {
+        let (mv, _) = best_and_score(&g, depth, "qsp");
+        assert_eq!(mv, "d1d5", "depth {depth}: stand-pat is blind to the recapture");
+        let (mv, _) = best_and_score(&g, depth, "qreply");
+        assert_ne!(mv, "d1d5", "depth {depth}: qreply must see exd5");
+    }
+}
