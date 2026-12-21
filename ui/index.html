@@ -145,7 +145,9 @@
 <script>
 const ROLE = { p: "pawn", n: "knight", b: "bishop", r: "rook", q: "queen", k: "king" };
 const POCKET_ORDER = ["p", "n", "b", "r", "q"];
-const SEATS = [[0, "white"], [1, "white"], [1, "black"], [0, "black"]];
+// Ply order, sent by the server (the engine's seat order); this is only a fallback.
+const SEATS_FALLBACK = [[0, "white"], [1, "white"], [0, "black"], [1, "black"]];
+function seats() { return (S && S.seats) || SEATS_FALLBACK; }
 const teamOf = (b, c) => ((b === 0 && c === "white") || (b === 1 && c === "black")) ? 1 : 2;
 
 let S = null;          // last server state
@@ -206,10 +208,10 @@ function pieceEl(role, color) { return el("piece", ROLE[role] + " " + color); }
 
 function render() {
   if (!S) return;
-  const seatIdx = SEATS.findIndex(([b, c]) => b === S.toMove.board && c === S.toMove.color);
+  const seatIdx = seats().findIndex(([b, c]) => b === S.toMove.board && c === S.toMove.color);
   // Fixed order strip.
   const order = document.getElementById("order"); order.innerHTML = "";
-  SEATS.forEach(([b, c], i) => {
+  seats().forEach(([b, c], i) => {
     const you = teamOf(b, c) === S.team;
     const chip = el("span", "chip " + (you ? "you" : "eng") + (i === seatIdx && !S.result ? " now" : ""),
       `${"AB"[b]}-${c === "white" ? "White" : "Black"} · ${you ? "You" : "Engine"}`);
@@ -397,7 +399,7 @@ function renderMoves() {
     const row = el("div", "cyc"); row.appendChild(el("span", "n", (i / 4 + 1) + "."));
     for (let j = i; j < i + 4; j++) {
       const m = S.log[j]; if (!m) { row.appendChild(el("span")); continue; }
-      const [b, c] = SEATS[j % 4];
+      const [b, c] = seats()[j % 4];
       row.appendChild(el("span", "m" + (teamOf(b, c) === S.team ? " you" : ""), `<small>${m.seat}</small>${m.san}`));
     }
     box.appendChild(row);

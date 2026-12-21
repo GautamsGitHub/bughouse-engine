@@ -3,7 +3,8 @@
 //! usage: ui [port] [threads] [hash-mb]   (default 8080, 4 threads, 64 MB) then open http://localhost:<port>
 //!
 //! You hold one team (two seats); the engine holds the other. Moves follow the engine's fixed ply
-//! order (A-White, B-White, B-Black, A-Black), so the teams alternate every ply. You have unlimited
+//! order (`SeatOrder`, default SYM: A-White, B-White, A-Black, B-Black; BUGHOUSE_ORDER=sym|mix|cur
+//! selects another). You have unlimited
 //! time. On the engine's turn it searches without a limit and shows each completed depth; it
 //! plays its current best move only when you press "Move now".
 //!
@@ -81,7 +82,7 @@ fn main() {
     let hash_mb: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(64).max(1);
     let state = Arc::new(Mutex::new(State {
         team: 1,
-        snaps: vec![Snapshot { game: Game::start(), ply: None }],
+        snaps: vec![Snapshot { game: Game::start_with(bughouse_uci::game::SeatOrder::from_env()), ply: None }],
         generation: 0,
         history: Vec::new(),
         thinking: None,
@@ -227,7 +228,7 @@ fn new_game(state: &Shared, team: u8) {
     stop_search(state);
     let mut st = state.lock().unwrap();
     st.team = team;
-    st.snaps = vec![Snapshot { game: Game::start(), ply: None }];
+    st.snaps = vec![Snapshot { game: Game::start_with(bughouse_uci::game::SeatOrder::from_env()), ply: None }];
     // Free the old table before allocating the new one, so peak memory stays at one table.
     st.tt = Arc::new(TranspositionTable::new(1));
     st.tt = Arc::new(TranspositionTable::new(st.hash_mb));
@@ -397,9 +398,15 @@ fn state_json(st: &State) -> String {
     let elapsed = st.thinking.as_ref().map_or(0, |t| t.started.elapsed().as_millis());
 
     format!(
-        "{{\"team\":{},\"toMove\":{{\"board\":{},\"color\":\"{}\"}},\"userTurn\":{},\"boards\":[{}],\"legal\":[{}],\"log\":[{}],\"result\":{},\"message\":\"{}\",\
+        "{{\"team\":{},\"seats\":[{}],\"toMove\":{{\"board\":{},\"color\":\"{}\"}},\"userTurn\":{},\"boards\":[{}],\"legal\":[{}],\"log\":[{}],\"result\":{},\"message\":\"{}\",\
 \"engine\":{{\"thinking\":{},\"elapsedMs\":{},\"history\":[{}],\"stability\":{{\"streak\":{},\"swing\":{},\"value\":{},\"label\":\"{}\"}}}}}}",
         st.team,
+        g.order
+            .seats()
+            .iter()
+            .map(|&(b, c)| format!("[{b},\"{}\"]", if c == Color::White { "white" } else { "black" }))
+            .collect::<Vec<_>>()
+            .join(","),
         to_board,
         if to_color == Color::White { "white" } else { "black" },
         user_turn,

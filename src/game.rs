@@ -1,5 +1,4 @@
-//! Two-board game state. The side to move is read from the two boards, so the fixed order needs
-//! no stored phase.
+//! Two-board game state. Play follows a fixed cyclic seat order (`SeatOrder`), carried by the game.
 
 use shakmaty::{
     fen::Fen, variant::Crazyhouse, CastlingMode, Color, EnPassantMode, FromSetup, Move, Piece,
@@ -9,22 +8,110 @@ use shakmaty::{
 pub const START_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR[] w KQkq - 0 1";
 pub const MATE: i32 = 100_000;
 
-/// Fixed ply order, indexed by phase: (board, colour) of the seat that moves.
-/// A-White, B-White, B-Black, A-Black. Each board still alternates colours, but the boards
-/// do not alternate, so a board's side to move does not identify the phase alone.
-pub const SEATS: [(usize, Color); 4] = [
-    (0, Color::White),
-    (1, Color::White),
-    (1, Color::Black),
-    (0, Color::Black),
-];
+/// The default ply order (SYM), indexed by phase: (board, colour) of the seat that moves.
+/// A-White, B-White, A-Black, B-Black: the boards alternate, so every seat is answered by its
+/// opponent two plies later with one move on the other board in between.
+/// Code that knows the game's order should use `game.order.seats()`.
+pub const SEATS: [(usize, Color); 4] = SeatOrder::DEFAULT.seats_const();
+
+/// Fixed cyclic ply order of the four seats. White moves first on each board in every order.
+/// SYM is the default: under CUR team 1 scored about 18% in self-play, under SYM about 48%
+/// (results/seatorder.txt).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum SeatOrder {
+    /// A-White, B-White, B-Black, A-Black (the old default). Team 1's seats are answered by their
+    /// opponent on the very next ply; team 2's seats after three plies (two moves on the other
+    /// board), which gives team 2 a large advantage.
+    Cur,
+    /// A-White, B-White, A-Black, B-Black. Every seat is answered by its opponent two plies later,
+    /// with exactly one move on the other board in between.
+    #[default]
+    Sym,
+    /// A-White, A-Black, B-White, B-Black. Each team has one seat answered after one ply and one
+    /// after three.
+    Mix,
+}
+
+impl SeatOrder {
+    pub const ALL: [SeatOrder; 3] = [SeatOrder::Cur, SeatOrder::Sym, SeatOrder::Mix];
+    pub const DEFAULT: SeatOrder = SeatOrder::Sym;
+
+    const fn seats_const(self) -> [(usize, Color); 4] {
+        match self {
+            SeatOrder::Cur => [(0, Color::White), (1, Color::White), (1, Color::Black), (0, Color::Black)],
+            SeatOrder::Sym => [(0, Color::White), (1, Color::White), (0, Color::Black), (1, Color::Black)],
+            SeatOrder::Mix => [(0, Color::White), (0, Color::Black), (1, Color::White), (1, Color::Black)],
+        }
+    }
+
+    /// (board, colour) of the seat moving at each phase.
+    #[inline]
+    pub fn seats(self) -> &'static [(usize, Color); 4] {
+        const CUR: [(usize, Color); 4] = SeatOrder::Cur.seats_const();
+        const SYM: [(usize, Color); 4] = SeatOrder::Sym.seats_const();
+        const MIX: [(usize, Color); 4] = SeatOrder::Mix.seats_const();
+        match self {
+            SeatOrder::Cur => &CUR,
+            SeatOrder::Sym => &SYM,
+            SeatOrder::Mix => &MIX,
+        }
+    }
+
+    /// Phase index of a seat in this order.
+    #[inline]
+    pub fn index_of(self, board: usize, color: Color) -> usize {
+        self.seats().iter().position(|&s| s == (board, color)).expect("every seat is in the order")
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            SeatOrder::Cur => "cur",
+            SeatOrder::Sym => "sym",
+            SeatOrder::Mix => "mix",
+        }
+    }
+
+    /// Parses "cur", "sym" or "mix" (case-insensitive).
+    pub fn parse(s: &str) -> Result<SeatOrder, String> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "cur" | "current" => Ok(SeatOrder::Cur),
+            "sym" => Ok(SeatOrder::Sym),
+            "mix" => Ok(SeatOrder::Mix),
+            other => Err(format!("unknown seat order {other:?} (cur, sym, mix)")),
+        }
+    }
+
+    /// The order named by the BUGHOUSE_ORDER environment variable, else the default. For tools
+    /// and match runners; the library itself never reads the environment.
+    pub fn from_env() -> SeatOrder {
+        match std::env::var("BUGHOUSE_ORDER") {
+            Ok(s) if !s.trim().is_empty() => SeatOrder::parse(&s).expect("BUGHOUSE_ORDER"),
+            _ => SeatOrder::default(),
+        }
+    }
+
+    /// Phases consistent with both boards' sides to move: before phase q, a board whose seats
+    /// have moved once in this cycle has Black to move, otherwise White.
+    fn phases_matching(self, turns: [Color; 2]) -> impl Iterator<Item = u8> {
+        let seats = *self.seats();
+        (0..4u8).filter(move |&q| {
+            (0..2).all(|b| {
+                let moved = seats[..q as usize].iter().filter(|s| s.0 == b).count();
+                let expect = if moved == 1 { Color::Black } else { Color::White };
+                turns[b] == expect
+            })
+        })
+    }
+}
 
 #[derive(Clone)]
 pub struct Game {
     /// Board A (index 0) and board B (index 1).
     pub boards: [Crazyhouse; 2],
-    /// Index into SEATS of the seat to move.
+    /// Index into `order.seats()` of the seat to move.
     pub phase: u8,
+    /// The fixed ply order this game follows.
+    pub order: SeatOrder,
     /// None while running. Otherwise the outcome from team 1's point of view:
     /// +MATE (team 1 wins), -MATE (team 2 wins), or 0 (draw by stalemate).
     pub result: Option<i32>,
@@ -208,29 +295,43 @@ impl Game {
         Game::from_fens(START_FEN, START_FEN).expect("start FEN is valid")
     }
 
-    /// The phase is read from both boards' move counters: total plies played so far, mod 4.
-    /// Positions must come from a game that followed the fixed order, or from start.
+    pub fn start_with(order: SeatOrder) -> Game {
+        Game::from_fens_with(START_FEN, START_FEN, order).expect("start FEN is valid")
+    }
+
+    /// `from_fens_with` in the default order.
     pub fn from_fens(fen_a: &str, fen_b: &str) -> Result<Game, String> {
+        Game::from_fens_with(fen_a, fen_b, SeatOrder::default())
+    }
+
+    /// The phase is read from both boards' move counters: total plies played so far, mod 4.
+    /// Positions must come from a game that followed `order`, or from start. If the counters do
+    /// not fit `order` (e.g. a position from a game played in another order), the phase is taken
+    /// from the boards' sides to move instead: the first phase after the counted one that fits.
+    pub fn from_fens_with(fen_a: &str, fen_b: &str, order: SeatOrder) -> Result<Game, String> {
         let boards = [parse_board(fen_a)?, parse_board(fen_b)?];
-        let phase = ((plies_on(&boards[0]) + plies_on(&boards[1])) % 4) as u8;
-        let (idx, colour) = SEATS[phase as usize];
-        if boards[idx].turn() != colour {
-            return Err(format!(
-                "FEN move counters do not match the fixed order: board {} should have {colour:?} to move",
-                if idx == 0 { "a" } else { "b" }
-            ));
-        }
+        let counted = ((plies_on(&boards[0]) + plies_on(&boards[1])) % 4) as u8;
+        let turns = [boards[0].turn(), boards[1].turn()];
+        let fits: Vec<u8> = order.phases_matching(turns).collect();
+        let phase = (0..4u8)
+            .map(|k| (counted + k) % 4)
+            .find(|q| fits.contains(q))
+            .ok_or_else(|| format!("sides to move do not fit seat order {}", order.name()))?;
         let board_hash = [hash_board(&boards[0], 0), hash_board(&boards[1], 1)];
-        let mut game = Game { boards, phase, result: None, board_hash, capture_pending: [false; 2] };
+        let mut game = Game { boards, phase, order, result: None, board_hash, capture_pending: [false; 2] };
         game.result = game.terminal_result_for(0).or_else(|| game.terminal_result_for(1));
         Ok(game)
     }
 
     /// Builds a game from raw parts (no fixed-order or terminal checks) and computes its hash.
-    /// Mainly for tests and tools that construct or transform positions directly.
+    /// Mainly for tests and tools that construct or transform positions directly. Default order.
     pub fn from_parts(boards: [Crazyhouse; 2], phase: u8, result: Option<i32>) -> Game {
+        Game::from_parts_with(boards, phase, result, SeatOrder::default())
+    }
+
+    pub fn from_parts_with(boards: [Crazyhouse; 2], phase: u8, result: Option<i32>, order: SeatOrder) -> Game {
         let board_hash = [hash_board(&boards[0], 0), hash_board(&boards[1], 1)];
-        Game { boards, phase, result, board_hash, capture_pending: [false; 2] }
+        Game { boards, phase, order, result, board_hash, capture_pending: [false; 2] }
     }
 
     /// Zobrist hash of the whole two-board state: both boards with their pockets, promoted flags,
@@ -248,11 +349,18 @@ impl Game {
 
     /// (board, colour) of the seat to move.
     pub fn seat_to_move(&self) -> (usize, Color) {
-        SEATS[self.phase as usize]
+        self.order.seats()[self.phase as usize]
     }
 
     pub fn team_to_move(&self) -> u8 {
         let (board, color) = self.seat_to_move();
+        team_of(board, color)
+    }
+
+    /// Team of the seat that moves after this one. Under CUR it is always the other team; under
+    /// SYM and MIX a team sometimes moves twice in a row.
+    pub fn next_team(&self) -> u8 {
+        let (board, color) = self.order.seats()[(self.phase as usize + 1) % 4];
         team_of(board, color)
     }
 
@@ -293,7 +401,7 @@ impl Game {
         let mut capture_pending = self.capture_pending;
         capture_pending[idx] = captured.is_some();
         let mut next =
-            Game { boards, phase: (self.phase + 1) % 4, result: None, board_hash, capture_pending };
+            Game { boards, phase: (self.phase + 1) % 4, order: self.order, result: None, board_hash, capture_pending };
         next.result = next.terminal_result_for(idx);
         next
     }
@@ -319,7 +427,7 @@ impl Game {
         board_hash[idx] = hash_board(&boards[idx], idx);
         let mut capture_pending = self.capture_pending;
         capture_pending[idx] = false;
-        Some(Game { boards, phase: (self.phase + 1) % 4, result: None, board_hash, capture_pending })
+        Some(Game { boards, phase: (self.phase + 1) % 4, order: self.order, result: None, board_hash, capture_pending })
     }
 
     /// Result if the board that just moved has its side to move mated or stalemated.

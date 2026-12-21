@@ -2,7 +2,7 @@
 //! check (usually a drop) just past the main search. Checks which option sets find them.
 
 use bughouse_uci::eval::evaluate;
-use bughouse_uci::game::Game;
+use bughouse_uci::game::{Game, SeatOrder};
 use bughouse_uci::search::{search_with, Control, Options, TranspositionTable};
 use shakmaty::CastlingMode;
 use std::sync::atomic::AtomicBool;
@@ -15,6 +15,8 @@ struct Case {
     fen_a: &'static str,
     fen_b: &'static str,
     depth: u32,
+    /// Depth in the CUR order. In SYM the defender (A-Black) moves one ply earlier when A-White
+    /// is to move, so defences use depth - 1 there to keep the threat just past the main search.
     /// Attack: solved if the search reports a forced mate. Defence: solved if the chosen move
     /// does not lose to a mate that a deeper default search finds.
     attack: bool,
@@ -45,6 +47,26 @@ const MATE_SCORE: i32 = 90_000;
 /// The default before `qchecks` and `qevasion` were switched on.
 const OFF: &str = "noqchecks,noqevasion";
 
+/// Orders the cases are checked in: the default (SYM) and the old CUR.
+const ORDERS: [SeatOrder; 2] = [SeatOrder::Sym, SeatOrder::Cur];
+
+fn game(case: &Case, order: SeatOrder) -> Game {
+    // In SYM, A-Black to move means B-Black to move too (A-W, B-W, A-B, B-B): use a quiet board B
+    // with Black to move so that A-Black moves first.
+    let fen_b = if order == SeatOrder::Sym && case.fen_a.contains(" b ") {
+        "4k3/pppp4/8/8/8/8/PPPP4/4K3 b - - 0 10"
+    } else {
+        case.fen_b
+    };
+    let g = Game::from_fens_with(case.fen_a, fen_b, order).unwrap();
+    assert_eq!(g.seat_to_move().0, 0, "{}: board A moves first", case.name);
+    g
+}
+
+fn depth(case: &Case, order: SeatOrder) -> u32 {
+    if order == SeatOrder::Sym && !case.attack { case.depth - 1 } else { case.depth }
+}
+
 fn run(g: &Game, depth: u32, opts: &str) -> (shakmaty::Move, i32, u64) {
     let stop = AtomicBool::new(false);
     let control = Control { stop: &stop, deadline: None, eval: &evaluate };
@@ -53,17 +75,17 @@ fn run(g: &Game, depth: u32, opts: &str) -> (shakmaty::Move, i32, u64) {
     (r.best.unwrap(), r.score, r.nodes)
 }
 
-fn best(case: &Case, opts: &str) -> (String, i32, u64) {
-    let g = Game::from_fens(case.fen_a, case.fen_b).unwrap();
-    let (m, s, n) = run(&g, case.depth, opts);
+fn best(case: &Case, order: SeatOrder, opts: &str) -> (String, i32, u64) {
+    let g = game(case, order);
+    let (m, s, n) = run(&g, depth(case, order), opts);
     (m.to_uci(CastlingMode::Standard).to_string(), s, n)
 }
 
 /// Whether `opts` at the case's depth solves it.
-fn solves(case: &Case, opts: &str) -> bool {
-    let g = Game::from_fens(case.fen_a, case.fen_b).unwrap();
+fn solves(case: &Case, order: SeatOrder, opts: &str) -> bool {
+    let g = game(case, order);
     let mover_is_team1 = g.team_to_move() == 1;
-    let (m, s, _) = run(&g, case.depth, opts);
+    let (m, s, _) = run(&g, depth(case, order), opts);
     if case.attack {
         return if mover_is_team1 { s >= MATE_SCORE } else { s <= -MATE_SCORE };
     }
@@ -79,13 +101,16 @@ fn solves(case: &Case, opts: &str) -> bool {
 #[test]
 #[ignore]
 fn survey() {
-    for c in CASES {
-        for opts in [OFF, "noqchecks", "noqevasion", "default"] {
-            let (m, s, n) = best(c, opts);
-            println!("{:22} {:18} d{} {:8} {:8} {:8} {}", c.name, opts, c.depth, m, s, n, solves(c, opts));
+    for order in ORDERS {
+        for c in CASES {
+            for opts in [OFF, "noqchecks", "noqevasion", "default"] {
+                let (m, s, n) = best(c, order, opts);
+                let d = depth(c, order);
+                println!("{order:?} {:22} {:18} d{d} {:8} {:8} {:8} {}", c.name, opts, m, s, n, solves(c, order, opts));
+            }
+            let (m, s, _) = best(&Case { depth: 8, ..*c }, order, OFF);
+            println!("{order:?} {:22} {:18} d8 {:8} {:8}", c.name, "ref", m, s);
         }
-        let (m, s, _) = best(&Case { depth: 8, ..*c }, OFF);
-        println!("{:22} {:18} d8 {:8} {:8}", c.name, "ref", m, s);
     }
 }
 
@@ -93,22 +118,28 @@ fn survey() {
 #[test]
 fn old_default_misses_drop_checks_at_the_horizon() {
     // These document the gap `qchecks` closes; a stronger default may legitimately solve some.
-    for c in CASES {
-        assert!(!solves(c, OFF), "{}: the old default now solves it; update the test", c.name);
+    for order in ORDERS {
+        for c in CASES {
+            assert!(!solves(c, order, OFF), "{order:?} {}: the old default now solves it; update the test", c.name);
+        }
     }
 }
 
 #[test]
 fn default_qchecks_with_qevasion_solves_all() {
-    for c in CASES {
-        assert!(solves(c, "default"), "{}", c.name);
+    for order in ORDERS {
+        for c in CASES {
+            assert!(solves(c, order, "default"), "{order:?} {}", c.name);
+        }
     }
 }
 
 #[test]
 fn qchecks_alone_sees_drop_mates_but_not_the_fork() {
-    for c in CASES {
-        // Without `qevasion` the checked side stands pat, so only checks that mate count.
-        assert_eq!(solves(c, "noqevasion"), c.name != "fork-defence", "{}", c.name);
+    for order in ORDERS {
+        for c in CASES {
+            // Without `qevasion` the checked side stands pat, so only checks that mate count.
+            assert_eq!(solves(c, order, "noqevasion"), c.name != "fork-defence", "{order:?} {}", c.name);
+        }
     }
 }

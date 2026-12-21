@@ -1,0 +1,52 @@
+Seat order and the team-1 bias (agent E, branch wave3-seatorder)
+
+Question: does the fixed ply order cause team 1's 15-20% self-play score?
+Orders (white first on each board in all):
+  CUR  A-White, B-White, B-Black, A-Black  team 1 seats answered next ply, team 2 seats after 3 plies
+  SYM  A-White, B-White, A-Black, B-Black  every seat answered after 2 plies, 1 other-board move between
+  MIX  A-White, A-Black, B-White, B-Black  each team has one 1-ply seat and one 3-ply seat
+
+Method
+  Self-play, default engine on both sides, 100 ms per move, 1 thread per side, 6 workers, max 300 plies.
+  BUGHOUSE_ORDER=<order> bench match <openings> 60 100 6 300 default default
+  60 games = first 30 openings, each played twice (identical engines, so the pair is not a colour swap).
+  Openings: openings/balanced1000.txt minus the 239 lines with Black to move on both boards (MIX can
+  never reach that state), 761 left; the same filtered file for all three orders. The openings were
+  balanced under CUR; in SYM/MIX the phase is taken from the boards' sides to move (from_fens_with).
+  Team-1 share of points per game, 95% interval from the per-game variance (rough; pairs correlated).
+
+Results (team 1 share of points)
+  CUR  0.183 +/- 0.098   (W 11 D 0 L 49)
+  SYM  0.483 +/- 0.126   (W 29 D 0 L 31)
+  MIX  0.567 +/- 0.125   (W 34 D 0 L 26)
+  Logs: results/seatorder-{cur,sym,mix}.log (per game "A" = team 1 on even games).
+
+Conclusion
+  The order explains the bias: CUR reproduces the known ~18%, and both alternatives are near 50%.
+  The 3-ply "sit" (seeing two other-board moves before answering) is worth roughly 30 points in 100.
+  SYM chosen as the new default: the most symmetric (every seat has the same answer delay), and
+  its result is the closest to 50%. MIX is within noise of 50% too, but gives each team one fast
+  and one slow seat, and cannot represent positions with both Blacks to move.
+
+Search correctness with a team moving twice in a row
+  - alphabeta/quiescence are team minimax (maximise = team to move is 1, per node), not negamax;
+    PVS and LMR null windows are taken on the node's own side; TT bounds are in team-1 terms.
+    tests/seat_order.rs checks depth-3 search (plain, PVS+TT, 3 threads) against a brute-force team
+    minimax for SYM and MIX, and plain vs full at depth 4 for every start phase.
+  - Bug found and fixed: delta pruning in quiescence bounds a capture's gain by the capture itself,
+    which assumes the opponent moves next. With the partner next, it can add a capture of its own,
+    so the pruning was unsound and made scores window-dependent (3-thread search disagreed with
+    1-thread). Delta pruning is now skipped when the next seat is on the same team (no change in CUR:
+    CUR depth-6 bench node counts are identical to master, 2,215,273).
+  - parity option generalised (default off); qreply/qchecks pending logic is order-generic.
+
+Speed (bench search bench/positions10.txt 6 1)
+  CUR 2,215,273 nodes, ~1.08 M nps (same as master). SYM 6,841,554 nodes, ~1.55 M nps.
+  SYM needs ~3x the nodes for the same nominal depth: consecutive same-team plies give alpha-beta
+  no cutoffs between them (two plies by one team act like one ply with b^2 moves). Time to depth 6
+  is about 2.1x. Expected; strength per second across orders is not comparable.
+
+Tests (cargo test --release): 41 passed, 0 failed, on both commits.
+  qchecks tactics 7/7 with the default in SYM and in CUR (defences use depth 2 in SYM, since A-Black
+  moves one ply earlier; the black attack uses a quiet board B with Black to move in SYM).
+  Order-specific mechanics tests (move lists in CUR order, qreply CUR blind spot) pinned to CUR.

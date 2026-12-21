@@ -1,8 +1,9 @@
 //! Iterative-deepening team minimax with alpha-beta, a shared transposition table, killer moves,
 //! a history heuristic and capture quiescence.
 //!
-//! Team 1 maximises and team 2 minimises. The fixed ply order puts consecutive plies on
-//! opposite teams, so this is plain minimax over teams rather than negamax. Every score, bound
+//! Team 1 maximises and team 2 minimises. In the default seat order (SYM: A-White, B-White,
+//! A-Black, B-Black) a team often moves twice in a row, so this is plain minimax over teams
+//! rather than negamax: each node maximises or minimises by its own team, never by ply parity. Every score, bound
 //! and window in this file is from team 1's point of view.
 //!
 //! Parallelism is at the root only: threads share one atomic bound and take root moves from a
@@ -78,13 +79,13 @@ pub struct Options {
     pub qevasion: bool,
     /// Report only iterations whose leaves come right after a move by B-White or A-Black, so
     /// the last main-search move is answered by the next seat on its own board (in quiescence).
-    /// Under the fixed order, the other parity leaves A-White's and B-Black's last moves
+    /// Under the CUR order, the other parity leaves A-White's and B-Black's last moves
     /// unanswered for three plies, which biases the search against team 1.
     pub parity: bool,
     /// Stand-pat modes: at a main-search leaf, each board's next seat must get a move (its reply
     /// to the last main-search move on that board) before anyone may stand pat. Until then a seat
     /// passes instead of standing pat; a seat that is not its board's reply only passes (or
-    /// recaptures). Under the fixed order one of the last two main-search moves is always team 1's
+    /// recaptures). Under the CUR order one of the last two main-search moves is always team 1's
     /// and its reply would otherwise sit two or three plies into quiescence.
     pub qreply: bool,
     /// Stand-pat modes: at the first quiescence ply, if not in check, also search non-captures
@@ -802,8 +803,8 @@ fn quiescence_sp(
         // quiescence sees mates.
         let mut moves = game.legal_moves();
         order(&mut moves);
-        // `qchecks`: this seat answers a quiescence check given at qply 0 (it moves at qply 1 or 3,
-        // depending on the seat order). Mark the board again so the other board passes once more and the checker gets a follow-up
+        // `qchecks`: this seat answers a quiescence check given at qply 0 (it moves at qply 1, 2
+        // or 3, depending on the seat order and passes). Mark the board again so the other board passes once more and the checker gets a follow-up
         // capture, e.g. the piece a forking drop attacks.
         let evasion_pending =
             if ctx.opts.qchecks && is_reply && qply <= 3 { child_pending | (1 << idx) } else { child_pending };
@@ -885,6 +886,9 @@ fn quiescence_sp(
         }
     }
     let prune_losing = ctx.opts.qsee && !game.boards[idx].is_check();
+    // Delta pruning bounds the gain by this one capture, which holds only if the opponent moves
+    // next. If the partner moves next (SYM, MIX), it may add its own capture: no delta pruning.
+    let static_eval = if game.next_team() == game.team_to_move() { None } else { static_eval };
     for m in captures {
         if prune_losing && obviously_losing(&game.boards[idx], &m) {
             continue;
@@ -1212,7 +1216,13 @@ pub fn search_with(
                 let mate = r.score.abs() >= MATE - MAX_PLY;
                 // With `parity`, an iteration whose last ply leaves the reply on the same board
                 // outside quiescence only orders moves for the next one.
-                let leaf_ok = !opts.parity || (u32::from(game.phase) + depth) % 2 == 0;
+                // The last main-search move is at phase + depth - 1; its board's reply is next if
+                // the following seat is on the same board. Orders with no such pair (SYM) accept
+                // every depth.
+                let seats = game.order.seats();
+                let same_board = |p: u32| seats[(p % 4) as usize].0 == seats[((p + 3) % 4) as usize].0;
+                let any_same = (0..4).any(same_board);
+                let leaf_ok = !opts.parity || !any_same || same_board(u32::from(game.phase) + depth);
                 if leaf_ok || mate || best.best.is_none() {
                     best = SearchResult {
                         best: r.best,

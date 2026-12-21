@@ -5,7 +5,8 @@
 //!
 //! Move tokens follow pychess's bpgn: cycle number, board letter, '.', SAN.
 //! Board letter: A/B for White's move on that board, a/b for Black's.
-//! Moves are listed in this engine's fixed ply order: A-White, B-White, B-Black, A-Black.
+//! Moves are listed in the game's seat order (default SYM: A-White, B-White, A-Black, B-Black;
+//! BUGHOUSE_ORDER selects another). Replay them with the same BUGHOUSE_ORDER.
 
 use std::io::Write;
 use std::sync::atomic::AtomicBool;
@@ -27,7 +28,7 @@ fn seat_letter(board: usize, colour: Color) -> char {
 }
 
 fn play_game(candidate_team: u8, movetime: Duration, max_plies: usize) -> (Vec<String>, Option<i32>) {
-    let mut game = Game::start();
+    let mut game = Game::start_with(bughouse_uci::game::SeatOrder::from_env());
     let mut tokens = Vec::new();
     let mut plies = 0;
     while game.result.is_none() && plies < max_plies {

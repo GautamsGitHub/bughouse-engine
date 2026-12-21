@@ -7,7 +7,7 @@
 
 use shakmaty::{attacks, variant::Crazyhouse, Bitboard, Color, Piece, Position, Role, Square};
 
-use crate::game::{Game, SEATS};
+use crate::game::Game;
 
 type Score = (i32, i32); // (middlegame, endgame)
 
@@ -524,16 +524,17 @@ unsafe fn evaluate_popcnt(game: &Game, w: &Weights) -> i32 {
 fn evaluate_impl(game: &Game, w: &Weights) -> i32 {
     let [a, b] = &game.boards;
     let phase_now = game.phase as i32;
-    // Seat index in the fixed order: A-White 0, B-White 1, B-Black 2, A-Black 3.
-    let wait = |idx: i32| {
+    // Plies until a seat moves next, from its index in the game's order.
+    let order = game.order;
+    let wait = |board: usize, color: Color| {
+        let idx = order.index_of(board, color) as i32;
         let pct = WAIT_PERCENT[((idx - phase_now).rem_euclid(4)) as usize];
         // Scale the discount, not the percent: weight 0 means no discount.
         100 - scale(100 - pct, w.pocket_wait)
     };
-    debug_assert_eq!(SEATS, [(0, Color::White), (1, Color::White), (1, Color::Black), (0, Color::Black)]);
 
-    let [(aw, paw), (ab, pab)] = board_terms(a, wait(0), wait(3), w);
-    let [(bw, pbw), (bb, pbb)] = board_terms(b, wait(1), wait(2), w);
+    let [(aw, paw), (ab, pab)] = board_terms(a, wait(0, Color::White), wait(0, Color::Black), w);
+    let [(bw, pbw), (bb, pbb)] = board_terms(b, wait(1, Color::White), wait(1, Color::Black), w);
 
     if w.phase_board == 0 {
         let mg = aw.0 + bb.0 - ab.0 - bw.0;
