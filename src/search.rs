@@ -63,6 +63,10 @@ pub struct Options {
     pub pvs: bool,
     /// Order root moves by the previous iteration's subtree sizes.
     pub root_order: bool,
+    /// With more than one thread: threads waiting for the first root move instead search the
+    /// siblings along its predicted line with a null window, leaving results in the table for
+    /// it (results/thread-scaling.txt). No effect at one thread.
+    pub pv_help: bool,
     /// Late move reductions for quiet moves. On by default (about 3x fewer nodes at depth 5, no
     /// strength loss in play). It changes fixed-depth results, so `plain` turns it off.
     pub lmr: bool,
@@ -118,6 +122,7 @@ impl Default for Options {
             history: true,
             pvs: true,
             root_order: true,
+            pv_help: false,
             lmr: true,
             qmode: QMode::StandPat,
             delta: true,
@@ -141,6 +146,7 @@ impl Options {
             history: false,
             pvs: false,
             root_order: false,
+            pv_help: false,
             lmr: false,
             // Quiescence is not an ordering heuristic: keep the default variant.
             qmode: Options::default().qmode,
@@ -173,6 +179,8 @@ impl Options {
                 "nopvs" => o.pvs = false,
                 "rootorder" => o.root_order = true,
                 "norootorder" => o.root_order = false,
+                "pvhelp" => o.pv_help = true,
+                "nopvhelp" => o.pv_help = false,
                 "lmr" => o.lmr = true,
                 "nolmr" => o.lmr = false,
                 "qforced" => o.qmode = QMode::Forced,
@@ -440,6 +448,8 @@ struct Ctx<'a> {
     tt: &'a TranspositionTable,
     opts: Options,
     heur: &'a mut Heuristics,
+    /// Set when the work this thread is helping with is finished elsewhere: stop it.
+    abort: Option<&'a AtomicBool>,
 }
 
 impl Ctx<'_> {
@@ -455,7 +465,7 @@ impl Ctx<'_> {
             self.seldepth = ply;
         }
         if self.nodes & 1023 == 0 {
-            if self.control.stop.load(Ordering::Relaxed) {
+            if self.control.stop.load(Ordering::Relaxed) || self.abort.is_some_and(|a| a.load(Ordering::Relaxed)) {
                 return Err(Stopped);
             }
             if let Some(deadline) = self.control.deadline {
@@ -1036,6 +1046,77 @@ struct DepthResult {
     root_nodes: Vec<u64>,
 }
 
+/// Run by threads idle while another searches the first root move `first` with a full window.
+/// That search runs down the predicted line (table moves) first. At each node on the line, from
+/// the deepest up, once the node's first reply has an exact score this searches the other
+/// replies with a null window at that score, as the first move's search will next, and leaves
+/// the results in the table for it. `next[p]` shares out the replies at ply `p`. Stops early
+/// (Err) via `ctx.abort`, `stopped` or a real stop.
+fn help_first_move(
+    game: &Game,
+    first: Move,
+    depth: u32,
+    next: &[AtomicUsize],
+    stopped: &AtomicBool,
+    ctx: &mut Ctx,
+) -> Result<(), Stopped> {
+    if !ctx.opts.pv_help || !ctx.opts.tt || !ctx.opts.pvs {
+        return Ok(());
+    }
+    // line[k]: the node at ply k + 1 (searched to depth - k - 1) and its ordered replies.
+    let mut line: Vec<(Game, MoveList)> = Vec::new();
+    let mut node = game.push(first);
+    for _ in 1..depth.saturating_sub(2) {
+        if node.result.is_some() {
+            break;
+        }
+        let mut moves = node.legal_moves();
+        if moves.is_empty() {
+            break;
+        }
+        // The same order in every helper (no per-thread heuristics), so `next` means the same
+        // move to all of them. The first move must match the searching thread's: the table move.
+        let Some(tt_move) = ctx.tt.probe(node.hash()).map(|e| e.mv).filter(|&mv| mv != 0) else {
+            break;
+        };
+        order(&mut moves);
+        let Some(pos) = moves.iter().position(|m| encode_move(m) == tt_move) else { break };
+        moves[..=pos].rotate_right(1);
+        let reply = node.push(moves[0]);
+        line.push((node, moves));
+        node = reply;
+    }
+    for (k, (node, moves)) in line.iter().enumerate().rev() {
+        let ply = k as i32 + 1;
+        let child_depth = depth - k as u32 - 2;
+        let reply0 = node.push(moves[0]).hash();
+        let done_already = |h: u64, d: u32| {
+            ctx.tt.probe(h).filter(|e| u32::from(e.depth) >= d && e.bound == Bound::Exact).map(|e| e.score)
+        };
+        let s0 = loop {
+            if done_already(node.hash(), child_depth + 1).is_some() {
+                break None;
+            }
+            if let Some(s) = done_already(reply0, child_depth) {
+                break Some(score_from_tt(s, ply + 1));
+            }
+            if ctx.abort.is_some_and(|a| a.load(Ordering::Relaxed)) || stopped.load(Ordering::Relaxed) {
+                return Err(Stopped);
+            }
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        };
+        let Some(s0) = s0 else { continue };
+        let maximise = node.team_to_move() == 1;
+        let (na, nb) = if maximise { (s0, s0 + 1) } else { (s0 - 1, s0) };
+        loop {
+            let j = next[k].fetch_add(1, Ordering::Relaxed);
+            let Some(m) = moves.get(j) else { break };
+            alphabeta(&node.push(*m), child_depth, na, nb, ply + 1, ctx)?;
+        }
+    }
+    Ok(())
+}
+
 /// Search the root to one fixed depth across `threads` workers. Returns Err if stopped part way,
 /// in which case the caller keeps the previous depth's result.
 fn search_depth(
@@ -1058,6 +1139,7 @@ fn search_depth(
     let stopped = AtomicBool::new(false);
     let root_nodes: Vec<AtomicU64> = root_order.iter().map(|_| AtomicU64::new(0)).collect();
     let first_done = AtomicBool::new(false);
+    let helper_next: Vec<AtomicUsize> = (0..depth).map(|_| AtomicUsize::new(1)).collect();
 
     std::thread::scope(|scope| {
         for heur in heuristics.iter_mut() {
@@ -1065,8 +1147,9 @@ fn search_depth(
                 (&alpha, &beta, &next, &best, (&total_nodes, &total_qnodes), &seldepth, &stopped);
             let root_nodes = &root_nodes;
             let first_done = &first_done;
+            let helper_next = &helper_next[..];
             scope.spawn(move || {
-                let mut ctx = Ctx { nodes: 0, qnodes: 0, seldepth: 0, control, tt, opts, heur };
+                let mut ctx = Ctx { nodes: 0, qnodes: 0, seldepth: 0, control, tt, opts, heur, abort: None };
                 loop {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     if i >= root_order.len() || stopped.load(Ordering::Relaxed) {
@@ -1074,6 +1157,17 @@ fn search_depth(
                     }
                     // Young brothers wait: the other root moves start once the first has set a
                     // bound, so they can use a null window instead of searching blind.
+                    if i > 0 && !first_done.load(Ordering::Acquire) {
+                        // Meanwhile, help with the siblings along the first move's predicted line.
+                        let nodes_before = ctx.nodes;
+                        ctx.abort = Some(first_done);
+                        let helped = help_first_move(game, root_order[0], depth, helper_next, stopped, &mut ctx);
+                        ctx.abort = None;
+                        root_nodes[0].fetch_add(ctx.nodes - nodes_before, Ordering::Relaxed);
+                        if helped.is_err() && !first_done.load(Ordering::Acquire) {
+                            stopped.store(true, Ordering::Relaxed);
+                        }
+                    }
                     while i > 0 && !first_done.load(Ordering::Acquire) {
                         if stopped.load(Ordering::Relaxed) {
                             break;
@@ -1110,7 +1204,7 @@ fn search_depth(
                             break;
                         }
                     };
-                    root_nodes[i].store(ctx.nodes - nodes_before, Ordering::Relaxed);
+                    root_nodes[i].fetch_add(ctx.nodes - nodes_before, Ordering::Relaxed);
                     let mut guard = best.lock().unwrap();
                     if maximise {
                         if score > guard.0 {

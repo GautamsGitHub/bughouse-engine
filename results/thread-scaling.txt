@@ -1,0 +1,69 @@
+Thread scaling: diagnosis and the `pvhelp` option (wave 1, agent T, 2026-12-21)
+==============================================================================
+
+bench/positions10.txt, `bench detail <depth> <threads>`, 16 MB TT, default options.
+Agent S was benchmarking at 1 thread at the same time, so times carry about +-10% noise; every
+comparison below ran back to back.
+
+Diagnosis (timing instrumentation in search_depth, master, depth 7, 4 threads)
+------------------------------------------------------------------------------
+- Per-thread speed is not the limit. Busy threads run about 2.1M nodes/s each at 4 threads,
+  against 2.0M at 1 thread. That rules out allocator or TT contention. Game::push copies a
+  fixed array and does not allocate.
+- Idle threads are the limit. Thread utilisation in the depth-7 iteration is 0.69:
+    22% of thread time is spent waiting for root move 0. Young brothers wait: the PV move is
+        searched by one thread while the other three sleep in the 100 us loop. At 4 threads this
+        phase is about 30% of each iteration's wall time.
+     8% is idle at the end of the iteration (the tail, while the last root moves finish).
+  Utilisation at depth 6: 0.75.
+- Splitting only at the root therefore caps any gain from removing idle time at about 1.4x at 4
+  threads. To do better, the search has to split below the root (YBWC or similar in alphabeta).
+  That conflicts with agent S's work in alphabeta, so I suggest it for a later wave.
+
+What was tried
+--------------
+1. Speculation: while waiting, search other root moves with a null window at the score of the
+   previous iteration (or two iterations back). Scores swing with depth parity (e.g. -314 at d5
+   and d6, -67 at d7), so few speculations settled. Even with fail-soft bounds only 54 of 186
+   settled. No gain. Dropped.
+2. Join: an idle thread joins a root move that another thread is still searching. They share the
+   TT, the first to finish reports, and the others stop through a per-move abort flag. Nodes
+   rose 10-25%. t4 d7 went from 4.90 to 4.74 s, but t4 d6 got worse (1.46 -> 1.63 s), and t2 was
+   flat. Dropped.
+3. PV help (kept as option `pvhelp`, default OFF): idle threads walk the predicted line of root
+   move 0 (TT moves, plies 1..depth-3). At each node, from the deepest up, a helper waits until
+   the node's first reply has an exact TT entry. It then searches the other replies with a null
+   window at that score, as the owner will next, and leaves the results in the TT. All helpers
+   use the same order (static order with the TT move first) and share the replies out through one
+   counter per ply. The owner's alphabeta is unchanged and picks the results up as TT cutoffs.
+   Helpers stop through Ctx::abort when move 0 is done.
+   Utilisation in the d7 iteration rose to about 0.9, with about 12% more nodes.
+
+Results (seconds for the 10 positions; nodes in millions; two back-to-back rounds)
+---------------------------------------------------------------------------------
+1 thread (master and this branch, either option): d6 6.84M nodes 4.08-4.20 s, d7 28.21M
+nodes 13.3-13.5 s.
+
+                    master             pvhelp
+t2 d6   r1/r2   2.42 / 2.35 s      2.31 / 2.35 s
+t4 d6   r1/r2   1.61 / 1.71 s      1.50 / 1.49 s     (~1.10x)
+t2 d7   r1/r2   7.99 / 7.69 s      8.51 / 7.91 s     (slightly worse)
+t4 d7   r1/r2   5.45 / 5.21 s      4.98 / 5.20 s     (~1.05x)
+
+Speedup over 1 thread at 4 threads: master about 2.5-2.8x (d6) and 2.5x (d7); pvhelp about
+2.8x (d6) and 2.6-2.7x (d7). The gain is well below the 1.3x needed to switch the default, and
+t2 d7 is slightly worse, so `pvhelp` stays off. With it off, every thread count runs exactly
+master's code path. The only extra work is one load of a None field every 1024 nodes, in
+Ctx::tick.
+
+1-thread identity: `bench detail 5 1` and `bench detail 6 1` give the same per-position best
+move, score, node count, seldepth and qnodes as master 889c246, with and without `pvhelp`
+(d6 total 6,841,554 nodes).
+
+Next steps, if thread scaling matters
+-------------------------------------
+- A real split below the root (YBWC at PV nodes inside alphabeta) is the only way past the ~1.4x
+  cap. It needs alphabeta's node logic and would conflict with the selectivity work, so it
+  should wait until that work has merged.
+- The tail (8%) could use the PV help idea on the slowest root move, but that move is searched
+  with a null window, so the helpers would need its window as well.
