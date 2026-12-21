@@ -164,6 +164,13 @@ impl Game {
         Ok(game)
     }
 
+    /// Builds a game from raw parts (no fixed-order or terminal checks) and computes its hash.
+    /// Mainly for tests and tools that construct or transform positions directly.
+    pub fn from_parts(boards: [Crazyhouse; 2], phase: u8, result: Option<i32>) -> Game {
+        let board_hash = [hash_board(&boards[0], 0), hash_board(&boards[1], 1)];
+        Game { boards, phase, result, board_hash, capture_pending: [false; 2] }
+    }
+
     /// Zobrist hash of the whole two-board state: both boards with their pockets, promoted flags,
     /// castling and en passant, plus the phase in the fixed order. Move counters are not hashed.
     pub fn hash(&self) -> u64 {

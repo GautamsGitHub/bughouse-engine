@@ -27,11 +27,16 @@ pub struct Weights {
     pub shelter: i32,       // own pawns in front of the king
     pub king_danger: i32,   // vulnerable squares around the king (attacked and undefended)
     pub drop_threat: i32,   // undefended empty king-zone squares when the enemy holds drops
+    /// Piece values in centipawns: pawn, knight, bishop, rook, queen. Not a percent.
+    pub values: [i32; 5],
 }
 
 impl Weights {
     pub const DEFAULT: Weights = Weights {
-        pocket_wait: 100,
+        // Off: at depth 3 (reference search with stand-pat) switching the waiting discount off
+        // gained +44 +/- 36 Elo on 100 opening pairs and +35 +/- 33 on 100 fresh pairs; at depth 2
+        // with the engine search it was neutral (+8 +/- 20). See results/ablation-*.txt.
+        pocket_wait: 0,
         pocket_pawn: 100,
         centre: 100,
         mobility: 100,
@@ -42,6 +47,7 @@ impl Weights {
         shelter: 100,
         king_danger: 100,
         drop_threat: 100,
+        values: VALUES,
     };
 
     /// Every positional term off, pocket discounts off: material with pocket pieces counted in full.
@@ -57,6 +63,7 @@ impl Weights {
         shelter: 0,
         king_danger: 0,
         drop_threat: 0,
+        values: VALUES,
     };
 }
 
@@ -64,15 +71,18 @@ fn scale(value: i32, percent: i32) -> i32 {
     value * percent / 100
 }
 
-fn value(role: Role) -> i32 {
+/// Standard piece values: pawn, knight, bishop, rook, queen.
+pub const VALUES: [i32; 5] = [100, 320, 330, 500, 900];
+
+fn value_in(values: &[i32; 5], role: Role) -> i32 {
     match role {
-        Role::Pawn => 100,
-        Role::Knight => 320,
-        Role::Bishop => 330,
-        Role::Rook => 500,
-        Role::Queen => 900,
         Role::King => 0,
+        r => values[r as usize - 1],
     }
+}
+
+fn value(role: Role) -> i32 {
+    value_in(&VALUES, role)
 }
 
 /// Weight of a role in the game phase: 0 for pawns and kings.
@@ -127,9 +137,10 @@ fn side_score(board: &Crazyhouse, color: Color, wait_pct: i32, w: &Weights) -> (
         let in_pocket = pockets.map_or(0, |p| p[piece] as i32);
         let pct = if role == Role::Pawn { scale(90, w.pocket_pawn) + (100 - w.pocket_pawn) } else { 100 };
         let pct = scale(pct, 100) * scale(wait_pct, 100) / 100;
-        let pocket_value = in_pocket * value(role) * pct / 100;
-        mg += on_board * value(role) + pocket_value;
-        eg += on_board * value(role) + pocket_value;
+        let v = value_in(&w.values, role);
+        let pocket_value = in_pocket * v * pct / 100;
+        mg += on_board * v + pocket_value;
+        eg += on_board * v + pocket_value;
         phase += on_board * phase_weight(role);
     }
 
@@ -222,12 +233,22 @@ fn king_danger(board: &Crazyhouse, color: Color, w: &Weights) -> i32 {
     let occ = bd.occupied();
     let enemy = !color;
     let king_piece = bd.by_piece(Piece { color, role: Role::King });
-    let enemy_drops: i32 = board.pockets().map_or(0, |p| {
-        [Role::Pawn, Role::Knight, Role::Bishop, Role::Rook, Role::Queen]
+    let (enemy_pawn_drops, enemy_piece_drops): (i32, i32) = board.pockets().map_or((0, 0), |p| {
+        let pawns = p[Piece { color: enemy, role: Role::Pawn }] as i32;
+        let pieces = [Role::Knight, Role::Bishop, Role::Rook, Role::Queen]
             .iter()
             .map(|&r| p[Piece { color: enemy, role: r }] as i32)
-            .sum()
+            .sum();
+        (pawns, pieces)
     });
+    // Squares the enemy can drop on: pawns cannot be dropped on the first or last rank.
+    let droppable = if enemy_piece_drops > 0 {
+        !occ
+    } else if enemy_pawn_drops > 0 {
+        !occ & !Bitboard::BACKRANKS
+    } else {
+        Bitboard::EMPTY
+    };
 
     let mut attack_units = 0;
     let mut vulnerable = 0;
@@ -240,7 +261,7 @@ fn king_danger(board: &Crazyhouse, color: Color, w: &Weights) -> i32 {
             if attackers > 0 {
                 vulnerable += 1;
             }
-            if enemy_drops > 0 && !occ.contains(sq) {
+            if droppable.contains(sq) {
                 drop_targets += 1;
             }
         }
@@ -326,4 +347,26 @@ pub fn evaluate_material(game: &Game) -> i32 {
             .sum()
     };
     (count(a, Color::White) + count(b, Color::Black)) - (count(a, Color::Black) + count(b, Color::White))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::game::START_FEN;
+
+    fn drop_threat_part(fen_a: &str) -> i32 {
+        let g = Game::from_fens(fen_a, START_FEN).unwrap();
+        evaluate_with(&g, &Weights::DEFAULT) - evaluate_with(&g, &Weights { drop_threat: 0, ..Weights::DEFAULT })
+    }
+
+    #[test]
+    fn pawn_drops_do_not_threaten_the_back_rank() {
+        // White king on e1, zone d1 d2 e2 f2 f1 all empty and undefended.
+        // Black holds a pawn: only d2, e2, f2 are drop targets.
+        assert_eq!(drop_threat_part("4k3/8/8/8/8/8/8/4K3[p] w - - 0 1"), -60);
+        // Black holds a knight: all five squares are.
+        assert_eq!(drop_threat_part("4k3/8/8/8/8/8/8/4K3[n] w - - 0 1"), -100);
+        // White's pocket pieces threaten Black's king, not White's.
+        assert_eq!(drop_threat_part("4k3/8/8/8/8/8/8/4K3[N] w - - 0 1"), 100);
+    }
 }

@@ -1,0 +1,58 @@
+Ablation at depth 3, reference search with stand-pat (ablate --standpat), December 2026
+=====================================================================================
+
+All matchups were measured with the OLD default (pocket_wait = 100). "default" below means that
+old default; "-term" means default with that term at 0. "X/Y" is X playing against Y; a bare name
+plays against the material-only baseline. Elo is for the first engine.
+
+Openings: openings/balanced1000.txt (random 8-24 plies, depth-2 material search within 120 cp).
+Each opening is played twice with the teams swapped. Error bars are 95%, from the pentanomial
+statistics (the opening pair is the sample). Fixed depth, so every game is deterministic.
+Max 300 plies (no game reached it). 7 worker threads, shared machine.
+
+Why the reference search: the engine's quiescence has no stand-pat (see
+tests/qsearch_standpat.rs), so it must play a capture whenever one exists. The reference search
+in src/bin/ablate.rs is plain alpha-beta plus captures-only quiescence that may stand pat.
+Why depth 3: even depths are degenerate in the fixed order (see "team bias" below).
+
+Run D: openings 1-100 (job order is opening-major; stopped after 100 complete pairs to save time)
+-----------------------------------------------------------------------------------------------
+reproduce: ablate openings/balanced1000.txt 100 3 7 300 default -king_danger/default \
+  -drop_threat/default -pocket_wait/default -mobility/default \
+  default,values=100:300:300:450:800/default default,king_danger=200/default --standpat
+(summary from results/pairs.py on results/ablation-d3-standpat.games.tsv)
+
+matchup                                        pairs  score  Elo   +/-  LOS     penta [0,.5,1,1.5,2]  team1
+default (vs material)                            100  0.775  +215   49  100.0%  [0, 0, 45, 0, 55]     28%
+-king_danger/default                             100  0.415   -60   35    0.0%  [22, 0, 73, 0, 5]     20%
+-drop_threat/default                              99  0.477   -16   32   16.9%  [13, 1, 76, 0, 9]     17%
+-mobility/default                                100  0.415   -60   42    0.2%  [28, 0, 61, 0, 11]    24%
+-pocket_wait/default                             100  0.562   +44   36   99.2%  [8, 0, 71, 1, 20]     21%
+default,king_danger=200/default                  100  0.535   +24   40   88.3%  [14, 0, 65, 0, 21]    26%
+default,values=100:300:300:450:800/default       100  0.545   +31   35   96.1%  [9, 0, 73, 0, 18]     16%
+
+Run E: confirmation on 100 FRESH openings (lines 501-600 of balanced1000.txt)
+-----------------------------------------------------------------------------
+depth 3 (reference search with stand-pat), 100 openings x 2 colours per matchup, max 300 plies, 744s
+-pocket_wait/default                     n  200 | W  110 D   0 L   90 | score 0.550 | Elo   +35 +/-  49 (tri) +/-  33 (penta) | LOS  98.1% | penta [7, 0, 76, 0, 17] | team1 17% | plies 97, 0 capped
+default,pocket_wait=0,values=100:300:300:450:800/default n  200 | W  109 D   0 L   91 | score 0.545 | Elo   +31 +/-  49 (tri) +/-  40 (penta) | LOS  93.8% | penta [13, 0, 65, 0, 22] | team1 20% | plies 96, 0 capped
+
+Conclusions
+-----------
+- The full eval is far stronger than material: +215 +/- 49 (depth 3) and +195 +/- 29 (depth 2,
+  engine search). The old "+35 +/- 153" was noise from 20 games.
+- king_danger and mobility are clearly useful (removing either costs about 60 Elo).
+- drop_threat: small, not significant (-16 +/- 32 when removed; -13 +/- 18 at depth 2).
+- pocket_wait is harmful at depth 3: +44 +/- 36, confirmed +35 +/- 33 on fresh openings
+  (pooled about +40 +/- 25). Neutral at depth 2. Now off in Weights::DEFAULT.
+- Compressed piece values (100/300/300/450/800) were +31 +/- 35 alone but added nothing on top
+  of pocket_wait=0 (+31 vs +35). Not adopted.
+- king_danger at 200%: +24 +/- 40, not significant. Not adopted.
+
+Team bias in the fixed order
+----------------------------
+"team1" is the share of points won by team 1 (A-White + B-Black) whichever engine held it. It is
+17-28% at depth 3 and 0% at depth 2 with stand-pat: team 1's moves are answered 3 plies later
+(A-White -> A-Black, B-Black -> B-White), while team 2's moves are answered on the next ply. A
+depth-2 or depth-3 search therefore never sees the reply to team 1's own move. Paired openings
+cancel this bias in the measurements, but most pairs end 1-1 (penta[2]), which costs power.
