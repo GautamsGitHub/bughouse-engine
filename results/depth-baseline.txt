@@ -1,0 +1,23 @@
+Depth work: baseline before any change (master 889c246, 2026-12-21)
+=====================================================================
+
+Default options, SYM order, 16 MB TT, bench/positions10.txt, `bench detail <depth> <threads>`.
+The machine was otherwise idle. Treat times as +-10%.
+
+depth threads   nodes        time     quiescence share
+  5     1        1,299,482    1.34 s   78%
+  6     1        6,841,554    4.11 s   58%
+  6     4        7,016,013    1.49 s   58%   (2.75x faster than 1 thread)
+  7     1       28,207,561   13.39 s   54%
+  7     4       28,508,249    5.35 s   55%   (2.50x faster than 1 thread)
+
+Growth per depth step at 1 thread: d5->d6 5.3x nodes, d6->d7 4.1x. Max seldepth at d6 is 14.
+
+Tactics (tests/qchecks.rs survey, `cargo test --release --test qchecks -- --ignored --nocapture`):
+7/7 solved by default under SYM, all at depth 2-4 with 0.3k-31k nodes. These positions are too shallow
+to measure depth gains. The depth work needs harder positions as well: mate in 2-3 by drop checks,
+and forks a few moves deep.
+
+Exactness tests (tests/search.rs, tests/seat_order.rs) compare full search with plain minimax using
+`nolmr`. A new reduction, pruning or extension needs an off switch that those tests can also turn
+off.
