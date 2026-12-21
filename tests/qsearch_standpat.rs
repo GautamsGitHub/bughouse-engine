@@ -1,10 +1,8 @@
-//! Documents a search issue found while measuring the evaluation (search.rs is owned elsewhere).
-//!
-//! The engine's quiescence has no stand-pat: whenever the side to move has a capture it must make
-//! one, even a losing one. Here board B's White queen on h5 can only capture defended pawns
-//! (Qxf7+ Kxf7, Qxh7 Rxh7). After any A-White move at depth 1, the leaf has B-White to move, so
+//! Regression test for the old quiescence without stand-pat, which forced the side to move to make
+//! a capture whenever it had one, even a losing one. Here board B's White queen on h5 can only
+//! capture defended pawns (Qxf7+ Kxf7, Qxh7 Rxh7). After any A-White move at depth 1, the leaf has B-White to move, so
 //! quiescence forces team 2 to throw the queen away and the root score is +1600 for team 1
-//! in a level position. Ignored until the search is fixed; run with `--ignored`.
+//! in a level position. Stand-pat quiescence (the default) fixes it.
 
 use std::sync::atomic::AtomicBool;
 
@@ -18,7 +16,6 @@ fn board(fen: &str) -> Crazyhouse {
 }
 
 #[test]
-#[ignore = "search.rs quiescence has no stand-pat"]
 fn quiescence_does_not_force_losing_captures() {
     let game = Game::from_parts(
         [

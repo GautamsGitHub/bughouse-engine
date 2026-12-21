@@ -9,6 +9,11 @@
 //! shared counter. The best move and its score are shared under a mutex. The transposition table
 //! is shared by all threads with lockless entries; killers and history are per thread.
 //!
+//! Quiescence (see `QMode`) searches captures with a stand-pat: the side to move's team may stop at
+//! the static score, so at a team 1 node it raises alpha and at a team 2 node it lowers beta.
+//! `QMode::Pass` refines this for handovers between boards; the old capture-only search without
+//! stand-pat (`QMode::Forced`) is kept for comparison.
+//!
 //! There is deliberately no null-move or futility pruning: passing is not free in bughouse (the
 //! partner board keeps moving and pockets fill up), and quiet moves can change material through
 //! drops and handovers.
@@ -24,6 +29,10 @@ use crate::game::{Game, MATE};
 const INF: i32 = 1_000_000_000;
 const MAX_PLY: i32 = 200;
 const QUIESCENCE_PLIES: u32 = 4;
+/// Quiescence ply limit in the stand-pat modes, passes included.
+const QS_PLIES: u32 = 8;
+/// Delta pruning margin on top of twice the victim's value.
+const DELTA_MARGIN: i32 = 200;
 const LMR_MIN_INDEX: usize = 4;
 
 #[derive(Debug, Clone, Copy)]
@@ -53,20 +62,79 @@ pub struct Options {
     pub pvs: bool,
     /// Order root moves by the previous iteration's subtree sizes.
     pub root_order: bool,
-    /// Late move reductions for quiet moves. Off by default: it changes fixed-depth results.
+    /// Late move reductions for quiet moves. On by default (about 3x fewer nodes at depth 5, no
+    /// strength loss in play). It changes fixed-depth results, so `plain` turns it off.
     pub lmr: bool,
+    /// Quiescence variant.
+    pub qmode: QMode,
+    /// Delta pruning in quiescence (stand-pat modes only): skip a capture that cannot lift the
+    /// static score to the bound even counting the piece twice (it also lands in a pocket).
+    pub delta: bool,
+    /// QMode::Pass only: at a node that must pass, search no captures unless they answer a capture.
+    pub qlite: bool,
+    /// Stand-pat modes: skip captures that lose material to the first recapture.
+    pub qsee: bool,
+    /// Stand-pat modes: search all evasions when in check instead of standing pat.
+    pub qevasion: bool,
+    /// Report only iterations whose leaves come right after a move by B-White or A-Black, so
+    /// the last main-search move is answered by the next seat on its own board (in quiescence).
+    /// Under the fixed order, the other parity leaves A-White's and B-Black's last moves
+    /// unanswered for three plies, which biases the search against team 1.
+    pub parity: bool,
+}
+
+/// How quiescence treats the side to move's option of not capturing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QMode {
+    /// No stand-pat: the side to move must capture if it can; at most `QUIESCENCE_PLIES` plies.
+    Forced,
+    /// Classic stand-pat: the side to move may stop with the static score.
+    StandPat,
+    /// Stand-pat, except while the last move on the other board was a capture that its victim
+    /// has not yet had the chance to answer. Then "not capturing" is a pass to the next seat, so
+    /// the recapture on the other board is still searched.
+    Pass,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { tt: true, tt_cutoffs: true, killers: true, history: true, pvs: true, root_order: true, lmr: false }
+        Options {
+            tt: true,
+            tt_cutoffs: true,
+            killers: true,
+            history: true,
+            pvs: true,
+            root_order: true,
+            lmr: true,
+            qmode: QMode::StandPat,
+            delta: true,
+            qlite: false,
+            qsee: false,
+            qevasion: false,
+            parity: false,
+        }
     }
 }
 
 impl Options {
-    /// Plain alpha-beta, as before the TT and ordering heuristics.
+    /// Plain alpha-beta, as before the TT and ordering heuristics. Keeps the default quiescence.
     pub fn plain() -> Self {
-        Options { tt: false, tt_cutoffs: false, killers: false, history: false, pvs: false, root_order: false, lmr: false }
+        Options {
+            tt: false,
+            tt_cutoffs: false,
+            killers: false,
+            history: false,
+            pvs: false,
+            root_order: false,
+            lmr: false,
+            // Quiescence is not an ordering heuristic: keep the default variant.
+            qmode: Options::default().qmode,
+            delta: Options::default().delta,
+            qlite: Options::default().qlite,
+            qsee: Options::default().qsee,
+            qevasion: Options::default().qevasion,
+            parity: Options::default().parity,
+        }
     }
 
     /// Parse a comma-separated list such as "notr,nopvs" or "plain" on top of the defaults.
@@ -90,6 +158,19 @@ impl Options {
                 "norootorder" => o.root_order = false,
                 "lmr" => o.lmr = true,
                 "nolmr" => o.lmr = false,
+                "qforced" => o.qmode = QMode::Forced,
+                "qsp" => o.qmode = QMode::StandPat,
+                "qpass" => o.qmode = QMode::Pass,
+                "delta" => o.delta = true,
+                "nodelta" => o.delta = false,
+                "qlite" => o.qlite = true,
+                "noqlite" => o.qlite = false,
+                "qsee" => o.qsee = true,
+                "noqsee" => o.qsee = false,
+                "qevasion" => o.qevasion = true,
+                "noqevasion" => o.qevasion = false,
+                "parity" => o.parity = true,
+                "noparity" => o.parity = false,
                 other => return Err(format!("unknown search option {other}")),
             }
         }
@@ -342,6 +423,11 @@ struct Ctx<'a> {
 
 impl Ctx<'_> {
     #[inline]
+    fn static_eval(&self, game: &Game) -> i32 {
+        (self.control.eval)(game)
+    }
+
+    #[inline]
     fn tick(&mut self, ply: i32) -> Result<(), Stopped> {
         self.nodes += 1;
         if ply > self.seldepth {
@@ -482,7 +568,11 @@ fn alphabeta(
         return Ok(terminal_score(result, ply));
     }
     if depth == 0 {
-        return quiescence(game, alpha, beta, ply, 0, ctx);
+        return if ctx.opts.qmode == QMode::Forced {
+            quiescence(game, alpha, beta, ply, 0, ctx)
+        } else {
+            quiescence_sp(game, alpha, beta, ply, 0, ctx)
+        };
     }
 
     let hash = game.hash();
@@ -504,7 +594,7 @@ fn alphabeta(
 
     let mut moves = game.legal_moves();
     if moves.is_empty() {
-        return Ok((ctx.control.eval)(game));
+        return Ok(ctx.static_eval(game));
     }
     let phase = game.phase;
     order_full(&mut moves, tt_move, phase, ply, ctx);
@@ -624,11 +714,11 @@ fn quiescence(
     }
     // No pass in this model, so there is no stand-pat: search captures only, else evaluate.
     if qply >= QUIESCENCE_PLIES {
-        return Ok((ctx.control.eval)(game));
+        return Ok(ctx.static_eval(game));
     }
     let mut captures: MoveList = game.legal_moves().into_iter().filter(is_capture).collect();
     if captures.is_empty() {
-        return Ok((ctx.control.eval)(game));
+        return Ok(ctx.static_eval(game));
     }
     order_captures(&mut captures);
     // The capture that last refuted a sibling at this ply goes first.
@@ -659,6 +749,159 @@ fn quiescence(
         }
     }
     Ok(best)
+}
+
+/// Quiescence with stand-pat (QMode::StandPat and QMode::Pass). Team minimax: at a team 1 node the
+/// static score raises alpha, at a team 2 node it lowers beta.
+fn quiescence_sp(
+    game: &Game,
+    mut alpha: i32,
+    mut beta: i32,
+    ply: i32,
+    qply: u32,
+    ctx: &mut Ctx,
+) -> Result<i32, Stopped> {
+    ctx.tick(ply)?;
+    ctx.qnodes += 1;
+    if let Some(result) = game.result {
+        return Ok(terminal_score(result, ply));
+    }
+    if qply >= QS_PLIES {
+        return Ok(ctx.static_eval(game));
+    }
+    let maximise = game.team_to_move() == 1;
+    let (idx, _) = game.seat_to_move();
+    if ctx.opts.qevasion && game.boards[idx].is_check() {
+        // In check: no stand-pat or pass; every evasion (drops included) is searched, so
+        // quiescence sees mates.
+        let mut moves = game.legal_moves();
+        order(&mut moves);
+        let mut best = if maximise { -INF } else { INF };
+        for m in moves {
+            let child = game.push(m);
+            let score = quiescence_sp(&child, alpha, beta, ply + 1, qply + 1, ctx)?;
+            if maximise {
+                best = best.max(score);
+                alpha = alpha.max(best);
+            } else {
+                best = best.min(score);
+                beta = beta.min(best);
+            }
+            if alpha >= beta {
+                break;
+            }
+        }
+        return Ok(best);
+    }
+    // Standing pat here would drop the pending recapture on the other board: pass instead.
+    let must_pass = ctx.opts.qmode == QMode::Pass && game.capture_pending[1 - idx];
+    let mut static_eval = None;
+    if must_pass {
+        // The pending recapture belongs to the side to move on the other board. If that is this
+        // seat's partner, passing can only help this team, so the static score is still a bound.
+        let other = 1 - idx;
+        let responder = crate::game::team_of(other, game.boards[other].turn());
+        if responder == game.team_to_move() {
+            let s = ctx.static_eval(game);
+            if (maximise && s >= beta) || (!maximise && s <= alpha) {
+                return Ok(s);
+            }
+        }
+    }
+    let stand = if must_pass {
+        match game.pass() {
+            Some(child) => quiescence_sp(&child, alpha, beta, ply + 1, qply + 1, ctx)?,
+            None => ctx.static_eval(game),
+        }
+    } else {
+        let s = ctx.static_eval(game);
+        static_eval = Some(s);
+        s
+    };
+    let mut best = stand;
+    if maximise {
+        if best >= beta {
+            return Ok(best);
+        }
+        alpha = alpha.max(best);
+    } else {
+        if best <= alpha {
+            return Ok(best);
+        }
+        beta = beta.min(best);
+    }
+
+    // Lite: while the other board waits for its recapture, only a recapture on this board is
+    // searched here besides the pass.
+    if must_pass && ctx.opts.qlite && !game.capture_pending[idx] {
+        return Ok(best);
+    }
+    let mut captures: MoveList = game.legal_moves().into_iter().filter(is_capture).collect();
+    order_captures(&mut captures);
+    let qkiller = if ctx.opts.killers { ctx.heur.qkillers[ply as usize] } else { 0 };
+    if qkiller != 0 {
+        if let Some(pos) = captures.iter().position(|m| encode_move(m) == qkiller) {
+            captures[..=pos].rotate_right(1);
+        }
+    }
+    let prune_losing = ctx.opts.qsee && !game.boards[idx].is_check();
+    for m in captures {
+        if prune_losing && obviously_losing(&game.boards[idx], &m) {
+            continue;
+        }
+        if let (true, Some(s)) = (ctx.opts.delta, static_eval) {
+            // The capture removes the victim and hands it to the partner's pocket.
+            let gain = 2 * capture_victim_value(&m) + m.promotion().map_or(0, victim_value) + DELTA_MARGIN;
+            // Fail soft with the optimistic bound, so a fail-low result stays a valid bound.
+            if maximise && s + gain <= alpha {
+                best = best.max(s + gain);
+                continue;
+            }
+            if !maximise && s - gain >= beta {
+                best = best.min(s - gain);
+                continue;
+            }
+        }
+        let child = game.push(m);
+        let score = quiescence_sp(&child, alpha, beta, ply + 1, qply + 1, ctx)?;
+        if maximise {
+            best = best.max(score);
+            alpha = alpha.max(best);
+        } else {
+            best = best.min(score);
+            beta = beta.min(best);
+        }
+        if alpha >= beta {
+            if ctx.opts.killers {
+                ctx.heur.qkillers[ply as usize] = encode_move(&m);
+            }
+            break;
+        }
+    }
+    Ok(best)
+}
+
+/// A capture by a piece worth more than its victim onto a square the opponent defends. The
+/// defender's recapture alone loses material (and hands the bigger piece to the other team), so
+/// quiescence skips it when the side to move may stand pat or pass instead.
+fn obviously_losing(board: &shakmaty::variant::Crazyhouse, m: &Move) -> bool {
+    let Move::Normal { role, from, to, capture: Some(victim), promotion: None } = *m else {
+        return false;
+    };
+    if role == Role::King || victim_value(role) <= victim_value(victim) {
+        return false;
+    }
+    let b = board.board();
+    let occupied = b.occupied() ^ shakmaty::Bitboard::from(from);
+    b.attacks_to(to, !board.turn(), occupied).any()
+}
+
+fn capture_victim_value(m: &Move) -> i32 {
+    match m {
+        Move::Normal { capture: Some(victim), .. } => victim_value(*victim),
+        Move::EnPassant { .. } => 100,
+        _ => 0,
+    }
 }
 
 struct DepthResult {
@@ -826,6 +1069,7 @@ pub fn search_with(
 
     order(&mut root_moves);
     let mut root_nodes: Option<Vec<u64>> = None;
+    let mut order_best: Option<Move> = None;
     for depth in 1..=max_depth {
         // Order root moves by the effort they took last iteration (a refuted move is usually
         // cheap), then put the previous best move first.
@@ -836,7 +1080,7 @@ pub fn search_with(
         } else {
             order(&mut root_moves);
         }
-        if let Some(prev) = &best.best {
+        if let Some(prev) = &order_best {
             if let Some(pos) = root_moves.iter().position(|m| m == prev) {
                 root_moves[..=pos].rotate_right(1);
             }
@@ -846,16 +1090,26 @@ pub fn search_with(
                 total_nodes += r.nodes;
                 total_qnodes += r.qnodes;
                 root_nodes = Some(r.root_nodes);
-                best = SearchResult {
-                    best: r.best,
-                    score: r.score,
-                    depth,
-                    seldepth: r.seldepth.max(0) as u32,
-                    nodes: total_nodes,
-                    qnodes: total_qnodes,
-                };
-                on_depth(&best);
-                if r.score.abs() >= MATE - MAX_PLY {
+                order_best = r.best;
+                let mate = r.score.abs() >= MATE - MAX_PLY;
+                // With `parity`, an iteration whose last ply leaves the reply on the same board
+                // outside quiescence only orders moves for the next one.
+                let leaf_ok = !opts.parity || (u32::from(game.phase) + depth) % 2 == 0;
+                if leaf_ok || mate || best.best.is_none() {
+                    best = SearchResult {
+                        best: r.best,
+                        score: r.score,
+                        depth,
+                        seldepth: r.seldepth.max(0) as u32,
+                        nodes: total_nodes,
+                        qnodes: total_qnodes,
+                    };
+                    on_depth(&best);
+                } else {
+                    best.nodes = total_nodes;
+                    best.qnodes = total_qnodes;
+                }
+                if mate {
                     break;
                 }
             }

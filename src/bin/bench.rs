@@ -3,6 +3,10 @@
 //!   bench movegen <file> <reps>                    legal-move generation throughput
 //!   bench search <file> <depth> <threads>          search nodes/sec over positions
 //!   bench detail <file> <depth> <threads>          per-position best move, score, nodes, time
+//!   bench prof <file> <reps>                       cost of legal_moves, evaluate, hash, push
+//!   bench match <openings> <games> <movetime-ms> <workers> <max-plies> <optsA> <optsB>
+//!                                                  play two search option sets against each other
+//! BENCH_OPTS (search, detail) sets search options, e.g. "qsp" or "plain,nott"; see Options::parse.
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -83,6 +87,8 @@ fn main() {
             let b = Options::parse(&args[8]).unwrap();
             let next = std::sync::atomic::AtomicUsize::new(0);
             let score = std::sync::Mutex::new((0usize, 0usize, 0usize));
+            // A's result (+1, 0, -1) per game index, for the paired statistics.
+            let results = std::sync::Mutex::new(vec![None::<i32>; games]);
             std::thread::scope(|scope| {
                 for _ in 0..workers.max(1) {
                     scope.spawn(|| loop {
@@ -96,6 +102,7 @@ fn main() {
                         let opts = if a_team1 { [a, b] } else { [b, a] };
                         let (r, plies) = play_options_game(opening, opts, movetime, max_plies);
                         let r_a = if a_team1 { r } else { -r };
+                        results.lock().unwrap()[i] = Some(r_a);
                         let mut s = score.lock().unwrap();
                         match r_a {
                             1 => s.0 += 1,
@@ -111,8 +118,47 @@ fn main() {
             let (w, d, l) = score.into_inner().unwrap();
             let n = (w + d + l) as f64;
             let p = (w as f64 + 0.5 * d as f64) / n;
-            println!("A {} vs B {}: W {w} D {d} L {l}, score {p:.3}, Elo {:+.0}",
-                args[7], args[8], -400.0 * (1.0 / p - 1.0).log10());
+            // 95% interval from the per-game score variance.
+            let var = (w as f64 * (1.0 - p).powi(2) + d as f64 * (0.5 - p).powi(2) + l as f64 * p.powi(2)) / n;
+            let se = (var / n).sqrt();
+            let elo = |p: f64| -400.0 * (1.0 / p.clamp(1e-3, 1.0 - 1e-3) - 1.0).log10();
+            println!(
+                "A {} vs B {}: W {w} D {d} L {l}, score {p:.3} +/- {:.3}, Elo {:+.0} [{:+.0}, {:+.0}]",
+                args[7], args[8], 1.96 * se, elo(p), elo(p - 1.96 * se), elo(p + 1.96 * se)
+            );
+            // Paired (pentanomial) statistics: games 2k and 2k+1 share an opening with the teams
+            // swapped, and the pair is the sample. This removes most of the fixed-order team bias.
+            let results = results.into_inner().unwrap();
+            let pairs: Vec<i32> = results
+                .chunks(2)
+                .filter_map(|c| match c {
+                    [Some(x), Some(y)] => Some(x + y + 2), // A's half-points over the pair, 0..=4
+                    _ => None,
+                })
+                .collect();
+            if !pairs.is_empty() {
+                let mut penta = [0usize; 5];
+                for &q in &pairs {
+                    penta[q as usize] += 1;
+                }
+                let np = pairs.len() as f64;
+                let ps: Vec<f64> = pairs.iter().map(|&q| q as f64 / 4.0).collect();
+                let pm = ps.iter().sum::<f64>() / np;
+                let pse = (ps.iter().map(|x| (x - pm).powi(2)).sum::<f64>() / np / np).sqrt();
+                // Points won by team 1 whichever option set held it (fixed-order bias).
+                let team1 = results
+                    .chunks(2)
+                    .filter_map(|c| match c {
+                        [Some(x), Some(y)] => Some((x + 1) as f64 + (1 - y) as f64),
+                        _ => None,
+                    })
+                    .sum::<f64>()
+                    / (4.0 * np);
+                println!(
+                    "paired: {} pairs, penta {penta:?}, score {pm:.3} +/- {:.3}, Elo {:+.0} [{:+.0}, {:+.0}], team1 {:.0}%",
+                    pairs.len(), 1.96 * pse, elo(pm), elo(pm - 1.96 * pse), elo(pm + 1.96 * pse), team1 * 100.0
+                );
+            }
         }
         Some("gen") => {
             let count: usize = args[2].parse().unwrap();
