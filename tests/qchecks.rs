@@ -143,3 +143,14 @@ fn qchecks_alone_sees_drop_mates_but_not_the_fork() {
         }
     }
 }
+
+#[test]
+fn selectivity_options_still_solve_all() {
+    for opts in ["lmrgrade,lmp", "lmrgrade,lmp,checkorder", "lmrgrade,lmp,checkorder,checkext"] {
+        for order in ORDERS {
+            for c in CASES {
+                assert!(solves(c, order, opts), "{opts} {order:?} {}", c.name);
+            }
+        }
+    }
+}
