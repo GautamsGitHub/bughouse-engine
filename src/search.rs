@@ -75,6 +75,11 @@ pub struct Options {
     pub qsee: bool,
     /// Stand-pat modes: search all evasions when in check instead of standing pat.
     pub qevasion: bool,
+    /// Report only iterations whose leaves come right after a move by B-White or A-Black, so
+    /// the last main-search move is answered by the next seat on its own board (in quiescence).
+    /// Under the fixed order, the other parity leaves A-White's and B-Black's last moves
+    /// unanswered for three plies, which biases the search against team 1.
+    pub parity: bool,
 }
 
 /// How quiescence treats the side to move's option of not capturing.
@@ -105,6 +110,7 @@ impl Default for Options {
             qlite: false,
             qsee: false,
             qevasion: false,
+            parity: false,
         }
     }
 }
@@ -126,6 +132,7 @@ impl Options {
             qlite: Options::default().qlite,
             qsee: Options::default().qsee,
             qevasion: Options::default().qevasion,
+            parity: Options::default().parity,
         }
     }
 
@@ -161,6 +168,8 @@ impl Options {
                 "noqsee" => o.qsee = false,
                 "qevasion" => o.qevasion = true,
                 "noqevasion" => o.qevasion = false,
+                "parity" => o.parity = true,
+                "noparity" => o.parity = false,
                 other => return Err(format!("unknown search option {other}")),
             }
         }
@@ -1059,6 +1068,7 @@ pub fn search_with(
 
     order(&mut root_moves);
     let mut root_nodes: Option<Vec<u64>> = None;
+    let mut order_best: Option<Move> = None;
     for depth in 1..=max_depth {
         // Order root moves by the effort they took last iteration (a refuted move is usually
         // cheap), then put the previous best move first.
@@ -1069,7 +1079,7 @@ pub fn search_with(
         } else {
             order(&mut root_moves);
         }
-        if let Some(prev) = &best.best {
+        if let Some(prev) = &order_best {
             if let Some(pos) = root_moves.iter().position(|m| m == prev) {
                 root_moves[..=pos].rotate_right(1);
             }
@@ -1079,16 +1089,26 @@ pub fn search_with(
                 total_nodes += r.nodes;
                 total_qnodes += r.qnodes;
                 root_nodes = Some(r.root_nodes);
-                best = SearchResult {
-                    best: r.best,
-                    score: r.score,
-                    depth,
-                    seldepth: r.seldepth.max(0) as u32,
-                    nodes: total_nodes,
-                    qnodes: total_qnodes,
-                };
-                on_depth(&best);
-                if r.score.abs() >= MATE - MAX_PLY {
+                order_best = r.best;
+                let mate = r.score.abs() >= MATE - MAX_PLY;
+                // With `parity`, an iteration whose last ply leaves the reply on the same board
+                // outside quiescence only orders moves for the next one.
+                let leaf_ok = !opts.parity || (u32::from(game.phase) + depth) % 2 == 0;
+                if leaf_ok || mate || best.best.is_none() {
+                    best = SearchResult {
+                        best: r.best,
+                        score: r.score,
+                        depth,
+                        seldepth: r.seldepth.max(0) as u32,
+                        nodes: total_nodes,
+                        qnodes: total_qnodes,
+                    };
+                    on_depth(&best);
+                } else {
+                    best.nodes = total_nodes;
+                    best.qnodes = total_qnodes;
+                }
+                if mate {
                     break;
                 }
             }
