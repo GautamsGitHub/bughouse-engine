@@ -215,9 +215,9 @@ impl Game {
         if let Some((color, role)) = captured {
             // shakmaty's Crazyhouse also files the captured piece in the mover's own pocket on this
             // board. Bughouse sends it to the partner only, so undo that entry.
-            boards[idx] = remove_from_pocket(&boards[idx], Piece { color: mover_color, role });
+            boards[idx].pockets_mut()[Piece { color: mover_color, role }] -= 1;
             let partner = 1 - idx;
-            boards[partner] = add_to_pocket(&boards[partner], Piece { color, role });
+            add_to_pocket(&mut boards[partner], Piece { color, role });
             board_hash[partner] = hash_board(&boards[partner], partner);
         }
         board_hash[idx] = hash_board(&boards[idx], idx);
@@ -299,20 +299,18 @@ fn captured_piece(board: &Crazyhouse, m: Move, mover_color: Color) -> Option<(Co
     }
 }
 
-fn remove_from_pocket(board: &Crazyhouse, piece: Piece) -> Crazyhouse {
-    let mut setup = board.to_setup(EnPassantMode::Legal);
-    let pockets = setup.pockets.get_or_insert_with(Default::default);
-    pockets[piece] -= 1;
-    Crazyhouse::from_setup(setup, CastlingMode::Standard)
-        .or_else(|e| e.ignore_too_much_material())
-        .expect("removing a pocket piece keeps a legal position")
-}
-
-fn add_to_pocket(board: &Crazyhouse, piece: Piece) -> Crazyhouse {
-    let mut setup = board.to_setup(EnPassantMode::Legal);
-    let pockets = setup.pockets.get_or_insert_with(Default::default);
-    pockets[piece] += 1;
-    Crazyhouse::from_setup(setup, CastlingMode::Standard)
-        .or_else(|e| e.ignore_too_much_material())
-        .expect("adding one pocket piece keeps a legal position")
+/// Adds one piece to a board's pockets. Edits the pocket in place, except when the board holds an
+/// en passant square that is pseudo-legal but not legal: the old `to_setup`/`from_setup` round trip
+/// dropped such a square, which changes the hash, so that rare case still rebuilds the board.
+fn add_to_pocket(board: &mut Crazyhouse, piece: Piece) {
+    if board.pseudo_legal_ep_square().is_some() && board.legal_ep_square().is_none() {
+        let mut setup = board.to_setup(EnPassantMode::Legal);
+        let pockets = setup.pockets.get_or_insert_with(Default::default);
+        pockets[piece] += 1;
+        *board = Crazyhouse::from_setup(setup, CastlingMode::Standard)
+            .or_else(|e| e.ignore_too_much_material())
+            .expect("adding one pocket piece keeps a legal position");
+    } else {
+        board.pockets_mut()[piece] += 1;
+    }
 }
