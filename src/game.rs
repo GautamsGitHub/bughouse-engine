@@ -74,6 +74,18 @@ mod zobrist {
     };
 }
 
+/// Zobrist key for holding `n` of `piece` in a pocket of board `idx`; 0 for an empty slot, matching
+/// `hash_board`, which hashes only non-zero counts.
+fn pocket_key(idx: usize, piece: Piece, n: usize) -> u64 {
+    use zobrist::*;
+    if n == 0 {
+        return 0;
+    }
+    let slot = (piece.color as usize * 5 + piece.role as usize - 1) * POCKET_COUNTS
+        + n.min(POCKET_COUNTS - 1);
+    KEYS[idx * PER_BOARD + POCKETS + slot]
+}
+
 /// Hash of one board's full state. `idx` selects the key set, so the same board on A and B hashes
 /// differently.
 pub fn hash_board(board: &Crazyhouse, idx: usize) -> u64 {
@@ -114,6 +126,56 @@ pub fn hash_board(board: &Crazyhouse, idx: usize) -> u64 {
         h ^= KEYS[base + EP + ep.file() as usize];
     }
     if board.turn() == Color::Black {
+        h ^= KEYS[base + TURN];
+    }
+    h
+}
+
+/// `hash_board(old, idx) ^ hash_board(new, idx)`, computed from what differs between the two
+/// boards. Cheaper than a full rehash after a move, which changes only a few squares.
+fn hash_delta(old: &Crazyhouse, new: &Crazyhouse, idx: usize) -> u64 {
+    use zobrist::*;
+    let base = idx * PER_BOARD;
+    let mut h = 0u64;
+    let (ob, nb) = (old.board(), new.board());
+    let changed = ob.occupied() ^ nb.occupied() | (ob.white() ^ nb.white());
+    // Squares whose occupant may differ: occupancy or colour changed, or a piece was replaced.
+    let mut roles_changed = changed;
+    for role in Role::ALL {
+        roles_changed |= ob.by_role(role) ^ nb.by_role(role);
+    }
+    for sq in roles_changed {
+        if let Some(p) = ob.piece_at(sq) {
+            h ^= KEYS[base + PIECES + (p.color as usize * 6 + p.role as usize - 1) * 64 + sq as usize];
+        }
+        if let Some(p) = nb.piece_at(sq) {
+            h ^= KEYS[base + PIECES + (p.color as usize * 6 + p.role as usize - 1) * 64 + sq as usize];
+        }
+    }
+    for sq in old.promoted() ^ new.promoted() {
+        h ^= KEYS[base + PROMOTED + sq as usize];
+    }
+    if let (Some(op), Some(np)) = (old.pockets(), new.pockets()) {
+        for color in Color::ALL {
+            for role in [Role::Pawn, Role::Knight, Role::Bishop, Role::Rook, Role::Queen] {
+                let (a, b) = (op[color][role] as usize, np[color][role] as usize);
+                if a != b {
+                    let piece = Piece { color, role };
+                    h ^= pocket_key(idx, piece, a) ^ pocket_key(idx, piece, b);
+                }
+            }
+        }
+    }
+    for sq in old.castles().castling_rights() ^ new.castles().castling_rights() {
+        h ^= KEYS[base + CASTLING + sq as usize];
+    }
+    if let Some(ep) = old.pseudo_legal_ep_square() {
+        h ^= KEYS[base + EP + ep.file() as usize];
+    }
+    if let Some(ep) = new.pseudo_legal_ep_square() {
+        h ^= KEYS[base + EP + ep.file() as usize];
+    }
+    if old.turn() != new.turn() {
         h ^= KEYS[base + TURN];
     }
     h
@@ -217,10 +279,16 @@ impl Game {
             // board. Bughouse sends it to the partner only, so undo that entry.
             boards[idx].pockets_mut()[Piece { color: mover_color, role }] -= 1;
             let partner = 1 - idx;
-            add_to_pocket(&mut boards[partner], Piece { color, role });
-            board_hash[partner] = hash_board(&boards[partner], partner);
+            let piece = Piece { color, role };
+            if add_to_pocket(&mut boards[partner], piece) {
+                // Only one pocket count changed: swap its key for the new count's.
+                let n = usize::from(boards[partner].pockets().expect("crazyhouse")[piece]);
+                board_hash[partner] ^= pocket_key(partner, piece, n - 1) ^ pocket_key(partner, piece, n);
+            } else {
+                board_hash[partner] = hash_board(&boards[partner], partner);
+            }
         }
-        board_hash[idx] = hash_board(&boards[idx], idx);
+        board_hash[idx] ^= hash_delta(&self.boards[idx], &boards[idx], idx);
 
         let mut capture_pending = self.capture_pending;
         capture_pending[idx] = captured.is_some();
@@ -341,7 +409,8 @@ fn captured_piece(board: &Crazyhouse, m: Move, mover_color: Color) -> Option<(Co
 /// Adds one piece to a board's pockets. Edits the pocket in place, except when the board holds an
 /// en passant square that is pseudo-legal but not legal: the old `to_setup`/`from_setup` round trip
 /// dropped such a square, which changes the hash, so that rare case still rebuilds the board.
-fn add_to_pocket(board: &mut Crazyhouse, piece: Piece) {
+/// Returns true if only the pocket changed (false: the board was rebuilt and needs a full rehash).
+fn add_to_pocket(board: &mut Crazyhouse, piece: Piece) -> bool {
     if board.pseudo_legal_ep_square().is_some() && board.legal_ep_square().is_none() {
         let mut setup = board.to_setup(EnPassantMode::Legal);
         let pockets = setup.pockets.get_or_insert_with(Default::default);
@@ -349,7 +418,9 @@ fn add_to_pocket(board: &mut Crazyhouse, piece: Piece) {
         *board = Crazyhouse::from_setup(setup, CastlingMode::Standard)
             .or_else(|e| e.ignore_too_much_material())
             .expect("adding one pocket piece keeps a legal position");
+        false
     } else {
         board.pockets_mut()[piece] += 1;
+        true
     }
 }
