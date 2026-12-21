@@ -1,4 +1,4 @@
-//! UCI front end. Commands: uci, isready, ucinewgame, setoption (Threads), position, go, stop,
+//! UCI front end. Commands: uci, isready, ucinewgame, setoption (Threads, Hash, SearchOptions), position, go, stop,
 //! quit, d.
 //!
 //! position accepts:
@@ -29,6 +29,8 @@ pub struct Engine {
     game: Game,
     threads: usize,
     hash_mb: usize,
+    /// Search features, from the SearchOptions string option (see `Options::parse`).
+    opts: Options,
     /// Kept across `go` commands of one game; cleared on ucinewgame.
     tt: Arc<TranspositionTable>,
     stop: Arc<AtomicBool>,
@@ -51,6 +53,7 @@ impl Engine {
             game: Game::start(),
             threads: 1,
             hash_mb: DEFAULT_HASH_MB,
+            opts: Options::default(),
             tt: Arc::new(TranspositionTable::new(DEFAULT_HASH_MB)),
             stop: Arc::new(AtomicBool::new(false)),
             worker: None,
@@ -79,7 +82,8 @@ impl Engine {
                 let _ = writeln!(
                     out,
                     "option name Threads type spin default 1 min 1 max 64\n\
-                     option name Hash type spin default {DEFAULT_HASH_MB} min 1 max 4096\nuciok"
+                     option name Hash type spin default {DEFAULT_HASH_MB} min 1 max 4096\n\
+                     option name SearchOptions type string default default\nuciok"
                 );
             }
             "isready" => {
@@ -136,6 +140,16 @@ impl Engine {
                 self.tt = Arc::new(TranspositionTable::new(self.hash_mb));
                 return;
             }
+        }
+        if lower.starts_with("name searchoptions") {
+            let v = lower.split_once("value").map_or("", |(_, v)| v.trim());
+            match Options::parse(v) {
+                Ok(o) => self.opts = o,
+                Err(e) => {
+                    let _ = writeln!(out, "info string {e}");
+                }
+            }
+            return;
         }
         let _ = writeln!(out, "info string unsupported option: {rest}");
     }
@@ -206,6 +220,7 @@ impl Engine {
 
         let game = self.game.clone();
         let threads = self.threads;
+        let opts = self.opts;
         let stop = Arc::clone(&self.stop);
         let tt = Arc::clone(&self.tt);
         let started = Instant::now();
@@ -215,7 +230,7 @@ impl Engine {
         let handle = std::thread::spawn(move || {
             let control = Control { stop: &stop, deadline, eval: &evaluate };
             let mut last: Option<Move> = None;
-            let res = search_with(&game, depth, threads, &control, Options::default(), &tt, |r| {
+            let res = search_with(&game, depth, threads, &control, opts, &tt, |r| {
                 let kind = score_text(r.score, game.team_to_move());
                 let ms = started.elapsed().as_millis().max(1);
                 let _ = tx.send(format!(

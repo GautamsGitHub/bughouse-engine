@@ -31,6 +31,10 @@ pub struct Game {
     /// Zobrist hash of each board on its own (pieces, promoted flags, pockets, turn, castling, ep).
     /// Kept up to date by `push`, which rehashes only the boards it changes.
     board_hash: [u64; 2],
+    /// Per board: the last move played on it was a capture, so the opponent on that board has not
+    /// yet had the chance to recapture. Quiescence uses this to decide when standing pat is safe.
+    /// Not part of the hash.
+    pub capture_pending: [bool; 2],
 }
 
 /// Zobrist keys, generated at compile time with splitmix64.
@@ -155,7 +159,7 @@ impl Game {
             ));
         }
         let board_hash = [hash_board(&boards[0], 0), hash_board(&boards[1], 1)];
-        let mut game = Game { boards, phase, result: None, board_hash };
+        let mut game = Game { boards, phase, result: None, board_hash, capture_pending: [false; 2] };
         game.result = game.terminal_result_for(0).or_else(|| game.terminal_result_for(1));
         Ok(game)
     }
@@ -211,9 +215,36 @@ impl Game {
         }
         board_hash[idx] = hash_board(&boards[idx], idx);
 
-        let mut next = Game { boards, phase: (self.phase + 1) % 4, result: None, board_hash };
+        let mut capture_pending = self.capture_pending;
+        capture_pending[idx] = captured.is_some();
+        let mut next =
+            Game { boards, phase: (self.phase + 1) % 4, result: None, board_hash, capture_pending };
         next.result = next.terminal_result_for(idx);
         next
+    }
+
+    /// The seat to move passes: its board's turn flips and play moves on to the next seat. Not a
+    /// legal bughouse move; quiescence uses it as "make some quiet move". None if the seat to move
+    /// is in check (passing would leave its king capturable) or the game is over.
+    pub fn pass(&self) -> Option<Game> {
+        if self.result.is_some() {
+            return None;
+        }
+        let (idx, _) = self.seat_to_move();
+        if self.boards[idx].is_check() {
+            return None;
+        }
+        let mut boards = self.boards.clone();
+        let mut setup = boards[idx].to_setup(EnPassantMode::Legal);
+        setup.swap_turn();
+        boards[idx] = Crazyhouse::from_setup(setup, CastlingMode::Standard)
+            .or_else(|e| e.ignore_too_much_material())
+            .ok()?;
+        let mut board_hash = self.board_hash;
+        board_hash[idx] = hash_board(&boards[idx], idx);
+        let mut capture_pending = self.capture_pending;
+        capture_pending[idx] = false;
+        Some(Game { boards, phase: (self.phase + 1) % 4, result: None, board_hash, capture_pending })
     }
 
     /// Result if the board that just moved has its side to move mated or stalemated.
