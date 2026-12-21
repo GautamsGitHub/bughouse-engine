@@ -50,18 +50,20 @@ pub struct Options {
     /// Principal variation search: null-window searches after the first move, re-searched on
     /// fail. Returns the same minimax value as full-window alpha-beta.
     pub pvs: bool,
+    /// Order root moves by the previous iteration's subtree sizes.
+    pub root_order: bool,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { tt: true, tt_cutoffs: true, killers: true, history: true, pvs: true }
+        Options { tt: true, tt_cutoffs: true, killers: true, history: true, pvs: true, root_order: true }
     }
 }
 
 impl Options {
     /// Plain alpha-beta, as before the TT and ordering heuristics.
     pub fn plain() -> Self {
-        Options { tt: false, tt_cutoffs: false, killers: false, history: false, pvs: false }
+        Options { tt: false, tt_cutoffs: false, killers: false, history: false, pvs: false, root_order: false }
     }
 
     /// Parse a comma-separated list such as "notr,nopvs" or "plain" on top of the defaults.
@@ -81,6 +83,8 @@ impl Options {
                 "nohistory" => o.history = false,
                 "pvs" => o.pvs = true,
                 "nopvs" => o.pvs = false,
+                "rootorder" => o.root_order = true,
+                "norootorder" => o.root_order = false,
                 other => return Err(format!("unknown search option {other}")),
             }
         }
@@ -266,13 +270,19 @@ const KILLER_PLIES: usize = MAX_PLY as usize + 8;
 /// Killers and history for one thread. Kept across iterations of one search.
 pub struct Heuristics {
     killers: Vec<[u16; 2]>,
+    /// One capture killer per ply for quiescence.
+    qkillers: Vec<u16>,
     /// Indexed by phase (seat), piece kind (6 board roles then 6 drop roles) and target square.
     history: Vec<i32>,
 }
 
 impl Heuristics {
     fn new() -> Self {
-        Heuristics { killers: vec![[0; 2]; KILLER_PLIES], history: vec![0; 4 * 12 * 64] }
+        Heuristics {
+            killers: vec![[0; 2]; KILLER_PLIES],
+            qkillers: vec![0; KILLER_PLIES],
+            history: vec![0; 4 * 12 * 64],
+        }
     }
 
     fn history_index(phase: u8, m: &Move) -> usize {
@@ -593,6 +603,13 @@ fn quiescence(
         return Ok((ctx.control.eval)(game));
     }
     order_captures(&mut captures);
+    // The capture that last refuted a sibling at this ply goes first.
+    let qkiller = if ctx.opts.killers { ctx.heur.qkillers[ply as usize] } else { 0 };
+    if qkiller != 0 {
+        if let Some(pos) = captures.iter().position(|m| encode_move(m) == qkiller) {
+            captures[..=pos].rotate_right(1);
+        }
+    }
 
     let maximise = game.team_to_move() == 1;
     let mut best = if maximise { -INF } else { INF };
@@ -607,6 +624,9 @@ fn quiescence(
             beta = beta.min(best);
         }
         if alpha >= beta {
+            if ctx.opts.killers {
+                ctx.heur.qkillers[ply as usize] = encode_move(&m);
+            }
             break;
         }
     }
@@ -619,6 +639,8 @@ struct DepthResult {
     nodes: u64,
     qnodes: u64,
     seldepth: i32,
+    /// Nodes spent under each root move, in `root_order` order.
+    root_nodes: Vec<u64>,
 }
 
 /// Search the root to one fixed depth across `threads` workers. Returns Err if stopped part way,
@@ -641,11 +663,15 @@ fn search_depth(
     let total_qnodes = AtomicUsize::new(0);
     let seldepth = AtomicI32::new(0);
     let stopped = AtomicBool::new(false);
+    let root_nodes: Vec<AtomicU64> = root_order.iter().map(|_| AtomicU64::new(0)).collect();
+    let first_done = AtomicBool::new(false);
 
     std::thread::scope(|scope| {
         for heur in heuristics.iter_mut() {
             let (alpha, beta, next, best, (total_nodes, total_qnodes), seldepth, stopped) =
                 (&alpha, &beta, &next, &best, (&total_nodes, &total_qnodes), &seldepth, &stopped);
+            let root_nodes = &root_nodes;
+            let first_done = &first_done;
             scope.spawn(move || {
                 let mut ctx = Ctx { nodes: 0, qnodes: 0, seldepth: 0, control, tt, opts, heur };
                 loop {
@@ -653,12 +679,25 @@ fn search_depth(
                     if i >= root_order.len() || stopped.load(Ordering::Relaxed) {
                         break;
                     }
+                    // Young brothers wait: the other root moves start once the first has set a
+                    // bound, so they can use a null window instead of searching blind.
+                    while i > 0 && !first_done.load(Ordering::Acquire) {
+                        if stopped.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_micros(100));
+                    }
+                    if stopped.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let m = root_order[i];
                     let child = game.push(m);
                     let (a, b) = (alpha.load(Ordering::Relaxed), beta.load(Ordering::Relaxed));
                     // After the first root move, try a null window first (PVS at the root).
                     let first = i == 0;
-                    let result = if opts.pvs && !first && a > -INF && b < INF {
+                    let nodes_before = ctx.nodes;
+                    let bounded = if maximise { a > -INF } else { b < INF };
+                    let result = if opts.pvs && !first && bounded {
                         let (na, nb) = if maximise { (a, a + 1) } else { (b - 1, b) };
                         match alphabeta(&child, depth - 1, na, nb, 1, &mut ctx) {
                             Ok(s) if (maximise && s > a) || (!maximise && s < b) => {
@@ -678,6 +717,7 @@ fn search_depth(
                             break;
                         }
                     };
+                    root_nodes[i].store(ctx.nodes - nodes_before, Ordering::Relaxed);
                     let mut guard = best.lock().unwrap();
                     if maximise {
                         if score > guard.0 {
@@ -689,6 +729,10 @@ fn search_depth(
                             *guard = (score, Some(m));
                         }
                         beta.fetch_min(guard.0, Ordering::Relaxed);
+                    }
+                    drop(guard);
+                    if i == 0 {
+                        first_done.store(true, Ordering::Release);
                     }
                 }
                 total_nodes.fetch_add(ctx.nodes as usize, Ordering::Relaxed);
@@ -708,6 +752,7 @@ fn search_depth(
         nodes: total_nodes.load(Ordering::Relaxed) as u64,
         qnodes: total_qnodes.load(Ordering::Relaxed) as u64,
         seldepth: seldepth.load(Ordering::Relaxed),
+        root_nodes: root_nodes.iter().map(|n| n.load(Ordering::Relaxed)).collect(),
     })
 }
 
@@ -751,9 +796,18 @@ pub fn search_with(
     let mut total_nodes = 0u64;
     let mut total_qnodes = 0u64;
 
+    order(&mut root_moves);
+    let mut root_nodes: Option<Vec<u64>> = None;
     for depth in 1..=max_depth {
-        // Put the previous best move first at each new depth.
-        order(&mut root_moves);
+        // Order root moves by the effort they took last iteration (a refuted move is usually
+        // cheap), then put the previous best move first.
+        if let (true, Some(counts)) = (opts.root_order, root_nodes.take()) {
+            let mut pairs: Vec<(u64, Move)> = counts.into_iter().zip(root_moves.iter().copied()).collect();
+            pairs.sort_by_key(|&(n, _)| std::cmp::Reverse(n));
+            root_moves = pairs.into_iter().map(|(_, m)| m).collect();
+        } else {
+            order(&mut root_moves);
+        }
         if let Some(prev) = &best.best {
             if let Some(pos) = root_moves.iter().position(|m| m == prev) {
                 root_moves[..=pos].rotate_right(1);
@@ -763,6 +817,7 @@ pub fn search_with(
             Ok(r) => {
                 total_nodes += r.nodes;
                 total_qnodes += r.qnodes;
+                root_nodes = Some(r.root_nodes);
                 best = SearchResult {
                     best: r.best,
                     score: r.score,
