@@ -1,0 +1,3 @@
+PROGRESS (13:19): configurable order committed (2c32abd, CUR default). Self-play default vs default, 60 games, 100 ms:
+team-1 share CUR 0.183 +/- 0.098, SYM 0.483 +/- 0.126, MIX 0.567 +/- 0.125. Large, clear effect.
+Next: separate commit switching the default to SYM.
