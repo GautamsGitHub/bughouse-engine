@@ -58,6 +58,9 @@ fn set_term(w: &mut Weights, term: &str, value: i32) {
         "drop_threat" => &mut w.drop_threat,
         "drop_danger" => &mut w.drop_danger,
         "phase_board" => &mut w.phase_board,
+        "pocket_bonus" => &mut w.pocket_bonus,
+        "safe_checks" => &mut w.safe_checks,
+        "boxed_king" => &mut w.boxed_king,
         _ => panic!("unknown term {term:?}"),
     };
     *field = value;

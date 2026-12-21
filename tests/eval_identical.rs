@@ -24,7 +24,7 @@ fn weight_sets() -> Vec<Weights> {
     ]
     .into_iter()
     // Terms added after the reference copy, at their neutral values.
-    .map(|w| Weights { drop_danger: 0, phase_board: 0, ..w })
+    .map(|w| Weights { drop_danger: 0, phase_board: 0, safe_checks: 0, boxed_king: 0, pocket_bonus: 100, ..w })
     .collect()
 }
 

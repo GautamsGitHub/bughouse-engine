@@ -1,0 +1,58 @@
+Eval quick wins from research/bughouse-strategy.md, depth 3 with stand-pat, December 2026
+=========================================================================================
+
+Setup: ablate --standpat, depth 3, 5 worker threads, max 300 plies, openings/balanced1000.txt.
+60 opening pairs per matchup (each opening played twice with teams swapped); errors are 95%
+pentanomial, from results/pairs.py on the .games.tsv logs. "X/Y" = X playing Y; Elo for X.
+Baseline "default" = Weights::DEFAULT at commit c73d77d (pocket_wait 0, standard values).
+
+Commands
+--------
+1. ablate openings/balanced1000.txt 60 3 5 300 default,values=100:300:300:415:590/default \
+     --standpat --log results/eval-quickwins-values.games.tsv                         (122 s)
+2. ablate openings/balanced1000.txt 60 3 5 300 default,pocket_pawn=0,pocket_bonus=112/default \
+     default,safe_checks=100/default default,safe_checks=100,boxed_king=100/default \
+     --standpat --log results/eval-quickwins-terms.games.tsv                          (~560 s)
+3. Confirmation of safe_checks on fresh openings 501-560, run while safe_checks=100 was the
+   default:  ablate openings/balanced1000.txt 60 3 5 300 default/default,safe_checks=0 \
+     --standpat --skip 500 --log results/eval-quickwins-confirm.games.tsv              (161 s)
+   In the committed log the matchup is renamed default,safe_checks=100/default and the
+   opening index is offset by 500 (ablate logs 0-59), so it pools with run 2.
+
+Results
+-------
+matchup                                         pairs  score  Elo   +/-  LOS    penta [0,.5,1,1.5,2]
+values=100:300:300:415:590 / default               60  0.517   +12   48  68.2%  [8, 0, 42, 0, 10]
+pocket_pawn=0,pocket_bonus=112 / default           60  0.467   -23   42  14.0%  [9, 0, 46, 0, 5]
+safe_checks=100 / default  (openings 1-60)         60  0.575   +53   46  98.9%  [4, 0, 43, 0, 13]
+safe_checks=100,boxed_king=100 / default           60  0.558   +41   40  97.8%  [3, 0, 47, 0, 10]
+safe_checks=100 / default  (fresh 501-560)         60  0.458   -29   55  14.6%  [14, 0, 37, 0, 9]
+safe_checks=100 / default  (pooled 120 pairs)     120  0.517   +12   36  73.7%  [18, 0, 80, 0, 22]
+
+Eval cost (evalbench 20000 positions, best of 15, machine shared with other jobs, so noisy):
+neutral weights ~640-660 ns/call; safe_checks=100 ~655-710; plus boxed_king ~650-660 (one
+outlier 940). Under +10%, far from the 2x limit. (The ~473 ns reference was an idle machine.)
+
+New Weights fields (all neutral by default; the eval is bit-identical to before)
+------------------------------------------------------------------------------
+pocket_bonus (percent, default 100): percent of value for every pocket piece, on top of the
+  pawn and waiting discounts.
+safe_checks (percent, default 0): king_danger adds attack units for each piece type the enemy
+  holds that has an empty, undefended square from which its drop gives check: knight 3,
+  rook lines 3, diagonals 2, pawn 1 (not back ranks); +1 for two or more squares; a queen
+  counts for both line types; at most 8 units. Units are tracked in tenths so the quadratic
+  attack formula stays exact when the term is off. Held pieces only (no "virtual" partner drops).
+boxed_king (percent, default 0): +4 attack units when, in addition, the king has no flight
+  square (adjacent, not own piece, not enemy-attacked).
+
+Conclusions
+-----------
+- Compressed values 415/590: +12 +/- 48. No change. (450/800 earlier: +31 +/- 35.)
+- Pocket premium 112% with full-value pocket pawns: -23 +/- 42. Not a win; stays off.
+- safe_checks: +53 +/- 46 on the first 60 pairs met the decision rule, but the fresh-opening
+  confirmation gave -29 +/- 55; pooled +12 +/- 36. Not a clear win: off by default.
+- boxed_king: no gain over safe_checks alone (+41 vs +53, same noise band). Off.
+- No defaults changed. The unit tests in eval.rs show the terms fire in the intended positions
+  (knight drop check on e2, open f2-a7 diagonal, boxed corner king vs luft).
+- The first-60 result for safe_checks being undone on fresh openings is a reminder that a single
+  60-pair run has a +/- 45-55 Elo window; effects of +20 or less cannot be seen at this size.

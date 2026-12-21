@@ -46,6 +46,8 @@ fn weight_sets() -> Vec<Weights> {
         Weights { drop_danger: 100, ..d },
         Weights { drop_danger: 250, drop_threat: 0, phase_board: 100, pocket_wait: 100, ..d },
         Weights { phase_board: 0, drop_danger: 0, ..d },
+        Weights { safe_checks: 100, boxed_king: 100, pocket_bonus: 112, pocket_pawn: 0, ..d },
+        Weights { safe_checks: 50, boxed_king: 150, drop_danger: 100, ..d },
     ]
 }
 

@@ -33,6 +33,14 @@ pub struct Weights {
     /// Taper each board by its own phase (pieces on that board plus both pockets on it) instead
     /// of one phase summed over both boards. A flag: 0 = summed (old), anything else = per board.
     pub phase_board: i32,
+    /// Percent of its value a pocket piece counts, on top of the pawn and waiting discounts
+    /// (100 = same as on the board; 110-115 = the drop-game premium for pieces in hand).
+    pub pocket_bonus: i32,
+    /// Safe drop checks in king danger: for each piece type the enemy holds on this board, empty
+    /// squares we do not defend from which a dropped piece of that type would give check.
+    pub safe_checks: i32,
+    /// Boxed king: no flight square and the enemy has a safe drop check (needs nothing else on).
+    pub boxed_king: i32,
     /// Piece values in centipawns: pawn, knight, bishop, rook, queen. Not a percent.
     pub values: [i32; 5],
 }
@@ -55,6 +63,13 @@ impl Weights {
         drop_threat: 100,
         drop_danger: 0,
         phase_board: 0,
+        // Off: 112% pocket premium with pocket pawns at 100% scored -23 +/- 42 (60 pairs, depth 3).
+        pocket_bonus: 100,
+        // Off: +53 +/- 46 on openings 1-60 but -29 +/- 55 on fresh openings 501-560 (pooled about
+        // +12) at depth 3 with stand-pat. See results/eval-quickwins.txt.
+        safe_checks: 0,
+        // Off: with safe_checks it scored +41 +/- 40, no better than safe_checks alone.
+        boxed_king: 0,
         values: VALUES,
     };
 
@@ -73,6 +88,9 @@ impl Weights {
         drop_threat: 0,
         drop_danger: 0,
         phase_board: 0,
+        pocket_bonus: 100,
+        safe_checks: 0,
+        boxed_king: 0,
         values: VALUES,
     };
 }
@@ -255,7 +273,7 @@ fn side_terms(board: &Crazyhouse, color: Color, wait_pct: i32, enemy_zone: u64, 
         let on_board = (bd.by_role(role) & own).count() as i32;
         let in_pocket = pocket.map_or(0, |p| p[role] as i32);
         let pct = if role == Role::Pawn { pawn_pct } else { 100 };
-        let pct = scale(pct, 100) * wait / 100;
+        let pct = scale(pct, 100) * wait / 100 * w.pocket_bonus / 100;
         let v = w.values[role as usize - 1];
         let total = on_board * v + in_pocket * v * pct / 100;
         mg += total;
@@ -395,9 +413,54 @@ fn king_danger(board: &Crazyhouse, color: Color, zone: u64, own: &Attacks, enemy
     if w.drop_danger != 0 && drop_targets > 0 {
         attack_units += drop_units(board, !color, undefended & !occ, w.drop_danger);
     }
-    let attack = scale(2 * attack_units * attack_units + 12 * vulnerable, w.king_danger);
+    // Attack units in tenths, so the drop-check terms can add fractions of a unit.
+    let mut tenths = 10 * attack_units;
+    if (w.safe_checks != 0 || w.boxed_king != 0) && (enemy_piece_drops > 0 || enemy_pawn_drops > 0) {
+        tenths += drop_check_tenths(board, color, own, enemy, w);
+    }
+    let attack = scale(2 * tenths * tenths / 100 + 12 * vulnerable, w.king_danger);
     let drops = scale(20 * drop_targets, w.drop_threat);
     (attack + drops).min(800)
+}
+
+/// Safe drop checks against `color`'s king, in tenths of an attack unit: for each piece type the
+/// enemy holds, whether an empty square we do not defend lets a drop of it give check (knight 3
+/// units, +1 for two or more squares; rook lines 3/+1; diagonals 2/+1; pawn 1, not on the back
+/// ranks; a queen counts for both line types), at most 8 units, scaled by `safe_checks`. Plus 4
+/// units scaled by `boxed_king` when the king also has no flight square.
+#[inline(always)]
+fn drop_check_tenths(board: &Crazyhouse, color: Color, own: &Attacks, enemy: &Attacks, w: &Weights) -> i32 {
+    let (Some(k), Some(p)) = (board.board().king_of(color), board.pockets()) else {
+        return 0;
+    };
+    let p = &p[!color];
+    let bd = board.board();
+    let occ = bd.occupied();
+    let safe = !occ.0 & !own.defends;
+    let kind = |held: bool, squares: u64, single: i32| -> i32 {
+        if !held || squares == 0 {
+            0
+        } else if squares & (squares - 1) == 0 {
+            single
+        } else {
+            single + 10
+        }
+    };
+    let mut t = kind(p.knight > 0, attacks::knight_attacks(k).0 & safe, 30)
+        + kind(p.rook > 0 || p.queen > 0, attacks::rook_attacks(k, occ).0 & safe, 30)
+        + kind(p.bishop > 0 || p.queen > 0, attacks::bishop_attacks(k, occ).0 & safe, 20)
+        + kind(p.pawn > 0, attacks::pawn_attacks(color, k).0 & safe & !Bitboard::BACKRANKS.0, 10);
+    if t == 0 {
+        return 0;
+    }
+    t = scale(t.min(80), w.safe_checks);
+    if w.boxed_king != 0 {
+        let flights = attacks::king_attacks(k).0 & !bd.by_color(color).0 & !enemy.attacks;
+        if flights == 0 {
+            t += scale(40, w.boxed_king);
+        }
+    }
+    t
 }
 
 /// Attack units for the pieces `dropper` holds on this board, which could be dropped on the
@@ -526,6 +589,46 @@ mod tests {
     fn drop_threat_part(fen_a: &str) -> i32 {
         let g = Game::from_fens(fen_a, START_FEN).unwrap();
         evaluate_with(&g, &Weights::DEFAULT) - evaluate_with(&g, &Weights { drop_threat: 0, ..Weights::DEFAULT })
+    }
+
+    fn danger_part(fen_a: &str, w: Weights) -> i32 {
+        let g = Game::from_fens(fen_a, START_FEN).unwrap();
+        evaluate_with(&g, &w) - evaluate_with(&g, &Weights { safe_checks: 0, boxed_king: 0, ..Weights::DEFAULT })
+    }
+
+    #[test]
+    fn safe_knight_drop_checks() {
+        let sc = Weights { safe_checks: 100, ..Weights::DEFAULT };
+        // King g1: knight check squares e2 f3 h3; the g2 pawn covers f3 and h3, e2 is safe.
+        let fen = "4k3/8/8/8/8/8/5PPP/6K1[n] w - - 0 1";
+        assert!(danger_part(fen, sc) < 0, "knight drop check counted");
+        // Without the knight in hand nothing changes.
+        assert_eq!(danger_part("4k3/8/8/8/8/8/5PPP/6K1 w - - 0 1", sc), 0);
+        // King on e1, knight squares d3 f3 c2 g2 all defended by pawns and a rook on 2nd rank.
+        let covered = "4k3/8/8/8/8/2PPPP2/2R3R1/4K3[n] w - - 0 1";
+        assert_eq!(danger_part(covered, sc), 0, "no safe knight check");
+        // White's knight in hand does not endanger White.
+        assert!(danger_part("4k3/8/8/8/8/8/5PPP/6K1[N] w - - 0 1", sc) > 0);
+    }
+
+    #[test]
+    fn safe_line_drop_checks() {
+        let sc = Weights { safe_checks: 100, ..Weights::DEFAULT };
+        // Open diagonal f2-a7 from g1: a black bishop drop on it gives check.
+        assert!(danger_part("4k3/8/8/8/8/8/6PP/6K1[b] w - - 0 1", sc) < 0);
+        // f2 and h2 close both diagonals: no bishop check square.
+        assert_eq!(danger_part("4k3/8/8/8/8/8/5PPP/R5K1[b] w - - 0 1", sc), 0);
+    }
+
+    #[test]
+    fn boxed_king() {
+        let bx = Weights { safe_checks: 0, boxed_king: 100, ..Weights::DEFAULT };
+        // King h1 behind g2 h2, g1 covered by the a7 bishop, black rook in hand: Rg1 is a safe
+        // drop check and the king has no flight square.
+        let boxed = danger_part("4k3/b7/8/8/8/8/6PP/7K[r] w - - 0 1", bx);
+        assert!(boxed < 0, "boxed king penalised");
+        // Luft h3: the king can go to h2, so no box.
+        assert_eq!(danger_part("4k3/b7/8/8/8/7P/6P1/7K[r] w - - 0 1", bx), 0);
     }
 
     #[test]
