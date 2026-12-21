@@ -31,7 +31,7 @@ Tactics (tests/qchecks.rs, 7 constructed positions; depth 3 for defences, 4 for 
   solved                        0/7        0/7       6/7        7/7
   Depth-8 old-default reference agrees with the solving moves.
 
-Node cost (bench detail ../bench/positions10.txt <d> 1, BENCH_OPTS=...)
+Node cost (bench detail bench/positions10.txt <d> 1, BENCH_OPTS=...)
   opts                 d4 nodes   d4 s    d5 nodes   d5 s
   noqchecks,noqevasion  129393   0.31     387906   0.50   (old default)
   qevasion only         131741   0.30     420435   0.57

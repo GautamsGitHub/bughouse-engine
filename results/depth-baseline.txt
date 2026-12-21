@@ -1,7 +1,7 @@
 Depth work: baseline before any change (master 889c246, 2026-12-21)
 =====================================================================
 
-Default options, SYM order, 16 MB TT, bench/positions10.txt, `bench detail <depth> <threads>`.
+Default options, SYM order, 16 MB TT, bench/positions10.txt (in this repo), `bench detail <depth> <threads>`.
 The machine was otherwise idle. Treat times as +-10%.
 
 depth threads   nodes        time     quiescence share

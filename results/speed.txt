@@ -1,7 +1,7 @@
 Speed work (agent D, branch wave2-speed). Search output is unchanged; only nodes per second changes.
 
-Benchmarks: bench search ../bench/positions10.txt 6 1 (1 thread, depth 6, 1,646,212 nodes every run)
-and bench prof ../bench/positions10.txt 200 (ns per call). The machine was shared with another agent,
+Benchmarks: bench search bench/positions10.txt 6 1 (1 thread, depth 6, 1,646,212 nodes every run)
+and bench prof bench/positions10.txt 200 (ns per call). The machine was shared with another agent,
 so load changed between runs. Treat single numbers as +-10%. The final comparison alternated the two
 binaries in the same window.
 
@@ -40,6 +40,6 @@ e  [profile.release] lto = "fat", codegen-units = 1. The biggest single gain (ev
 
 Identity check (after every step): bench detail at 1 thread, comparing per position the best move,
 score, nodes, seldepth and qnodes against master's output:
-  bench detail ../bench/positions10.txt 6 1          (10 positions, depth 6)
+  bench detail bench/positions10.txt 6 1          (10 positions, depth 6)
   bench detail tests/data/eval_positions.txt 5 1     (60 positions, depth 5)
 Identical at every step (a-e), including target-cpu=native. cargo test --release: 31 passed.
