@@ -1,0 +1,55 @@
+Turn-order blind spot: `parity` and new `qreply`
+=================================================
+
+Where the blind spot comes from
+-------------------------------
+Fixed order A-White(t1), B-White(t2), B-Black(t1), A-Black(t2). A team-2 move is answered by
+the next ply (B-White -> B-Black, A-Black -> A-White); a team-1 move only three plies later.
+For any depth d, one of the last two main-search moves is team 1's, and its reply lands one or
+two plies into quiescence. The leaf seat (always the reply on its own board) or a seat in between
+can stand pat first, so that reply is never searched (e.g. Qxd5?? with ...exd5 at depth 1 or 2).
+No choice of iteration depth avoids this, so `parity` (report only even-leaf iterations) can
+only choose which team-1 move goes unanswered.
+
+New option `qreply` (src/search.rs, off by default)
+---------------------------------------------------
+At a main-search leaf both boards' next seats owe a reply. Until both have moved in quiescence,
+no seat stands pat: it passes (Game::pass) or captures. A seat that is not its board's reply
+(the seat between the leaf and the other board's replier: B-Black when the leaf is B-White,
+A-White when the leaf is A-Black) only passes, or recaptures if its board has a capture pending. Like qpass,
+the static score still gives a cutoff when the pending replier is the side to move's partner.
+Test: tests/quiescence.rs qreply_answers_team1_moves_at_the_horizon (qsp plays Qxd5?? at
+depth 1 and 2, qreply doesn't).
+
+Commands (100 ms/move, 5 workers, max 300 plies, openings/balanced1000.txt, paired)
+------------------------------------------------------------------------------------
+bench match openings/balanced1000.txt 120 100 5 300 parity default
+  parity vs default: 60 pairs, penta [13,0,44,0,3], score 0.417 +/- 0.062,
+  Elo -58 [-104, -15], team1 18%
+bench match ... 120 100 5 300 qreply default      (first version, no same-team cutoff)
+  qreply vs default: 60 pairs, penta [6,1,47,0,6], score 0.496 +/- 0.057,
+  Elo -3 [-43, +37], team1 12%
+bench match ... 60 100 5 300 qreply qreply        (self-play, first version)
+  30 pairs, team1 17%
+bench match ... 60 100 5 300 default default      (self-play baseline)
+  30 pairs, team1 20%
+bench match ... 120 100 5 300 qreply default      (committed version, with same-team cutoff)
+  qreply vs default: 60 pairs, penta [10,0,44,0,6], score 0.467 +/- 0.065,
+  Elo -23 [-69, +22], team1 15%
+
+Node cost (bench detail, first 20 balanced openings, 1 thread; BENCH_OPTS=...)
+  depth 4: default 192,960   qreply v1 342,430 (1.8x)   qreply 293,127 (1.5x)
+  depth 5: default 428,598   qreply v1 1,025,759 (2.4x) qreply 851,586 (2.0x)
+  parity: identical nodes to default (it only changes which iteration is reported).
+
+Conclusion
+----------
+- `parity` is not a fix: -58 Elo [-104, -15] vs default, team1 still 18%. Leave off.
+- `qreply` closes the blind spot (unit test) but is neutral to slightly negative at 100 ms
+  (-3 and -23 Elo, both +/- ~45) because it costs 1.5-2x nodes at depth 4-5. Left off.
+- The team-1 share does not move toward 50%: self-play 20% default vs 17% qreply, and 12-15%
+  in qreply-vs-default. So the leaf blind spot is not what causes the team bias. Likely
+  causes left to check: the fixed order itself is not team-symmetric (the only symmetry,
+  board swap + colour mirror, maps team 1 to team 1; team-1 seats always move 1 ply after
+  their board opponent, team-2 seats 3 plies after, seeing two other-board moves first), or
+  something in the eval. Paired openings already cancel the bias in measurements.
