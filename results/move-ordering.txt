@@ -1,0 +1,56 @@
+Wave 4, agent O: move ordering (branch wave4-order, 2026-12-22)
+================================================================
+Verdict: no default change. Main-search move ordering is already near-saturated; perfect ordering
+would save at most ~15% of nodes at depth 7, so the 1.25x bar cannot be reached by ordering alone.
+The node budget is dominated by depth-1 all-nodes (no cutoff) and the quiescence below them, where
+ordering decides only which quiet moves LMP skips, not how many children are searched.
+
+Instrumentation (compile-time: build with BUGHOUSE_ORDER_STATS=1, `bench detail` then prints
+order-stats on stderr; compiled out otherwise, default node counts identical to master).
+positions10, 1 thread, depth 7, default options:
+  interior (alphabeta) nodes 476,765 of 4,332,115 total; 74.1% cut off; avg 40 legal moves
+  cutoff on move 1: 97.7%; move 2: 1.5%; moves 3-4: 0.7%; later: 0.1%. Average cutoff index 0.04.
+  cutoff move kind: capture/promotion 71.7%, killer 20.9%, TT move 7.1%, other quiet 0.2%, drop 0.0%
+  by remaining depth: cut%   cut-on-1st  nodes searched before the cutoff move (% of cut-node subtrees)
+    depth 1           75.4%  99.0%         54k   (4.5%)
+    depth 2           58.6%  84.2%        205k  (21.6%)
+    depth 3           74.6%  87.1%        109k   (7.4%)
+    depth 4           84.8%  91.5%        113k   (4.2%)
+    depth 5           79.8%  95.9%         86k   (5.1%)
+    depth 6 (ply 1)   15.4%  60.4%        244k  (77.5%; only 48 cut nodes, refuting root moves)
+  (the wasted counts nest, so ~800k is an upper bound on what perfect ordering saves: <= ~19%.)
+  Late cutoffs at depth 2 (3,442): killer 2,775, capture 417, quiet 173, quiet check 65, drop 12;
+  the first move there was the TT move 1,733 times, a capture 1,580 times.
+
+New options (Options::parse; all off by default and in exact, pure ordering changes):
+  cm / cmboard / nocm    countermove heuristic: per seat, the quiet move that last refuted the
+                         previous move (piece kind x target), sorted right after the killers.
+                         cm keys on the preceding ply (other board under SYM); cmboard on the last
+                         move on the mover's own board within 3 plies (2 plies back under SYM).
+  seeorder / seelast / seeequal / noseeorder
+                         captures of a cheaper piece with SEE < 0 sort below the killers (seeorder),
+                         after all quiet moves (seelast), or also SEE == 0 below killers (seeequal).
+
+Nodes and time to depth, bench detail, 1 thread, 16 MB (machine nearly idle; times +-5%):
+options          p10 d6 nodes  time    p10 d7 nodes  time    p40 d6 nodes  time
+default (master)   1,468,874  0.71s     4,332,115  2.11s     6,200,595  3.04s
+cm                 1,472,146            4,539,908  (+4.8%)   6,213,388  2.97s
+cmboard            1,475,845            4,632,171  (+6.9%)   6,181,805  2.96s
+seeorder           1,436,739  0.71s     4,354,550  2.14s     5,863,862  2.89s  (-5.4%)
+seeequal           1,436,739  0.72s     4,354,550  2.27s
+seelast            1,861,690            5,495,592  (+27%)
+(cm/cmboard/seelast d6/d7 times from the stats build, comparable within ~5%.)
+
+Countermoves do not pay: killers already take the refutations (a killer is the cutoff move in
+81% of late depth-2 cutoffs), and the countermove almost never is the cutoff move itself.
+seeorder moves late depth-2 cutoffs earlier (wasted 21.6% -> 16.9%) but saves only 0-5% overall.
+History already has gravity (h += b - h*|b|/16384, bonus depth^2 <= 400, halved between
+iterations); drops and board moves already have separate history rows (kinds 6-11 vs 0-5).
+
+Not done: the match (no candidate came near the 1.25x bar), deep_tactics for the new options
+(they are off by default; ordering cannot change the exact minimax value).
+
+Where the nodes are instead: depth-1 all-nodes (~104k at d7) each search ~10 quiet moves plus
+every capture and check, each into quiescence. Better targets than ordering: cheaper/smaller
+quiescence under depth-1 nodes, history-based LMP/LMR at all-nodes (prune quiet moves with
+negative history earlier), and the ply-1 nodes that refute root moves (77% waste, 5.6% of nodes).
