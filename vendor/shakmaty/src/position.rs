@@ -1192,6 +1192,34 @@ impl Position for Chess {
         })
     }
 
+    /// Local patch (bughouse engine): captures only, in the same order as
+    /// filtering `legal_moves()`, without generating the quiet moves.
+    fn capture_moves(&self) -> MoveList {
+        build_move_list((), move |(), moves| {
+            let king = self
+                .board()
+                .king_of(self.turn())
+                .expect("king in standard chess");
+
+            let has_ep = gen_en_passant(self.board(), self.turn(), self.ep_square, moves);
+
+            let checkers = self.checkers();
+            if checkers.is_empty() {
+                let target = self.them();
+                gen_non_king(self, target, moves);
+                gen_safe_king(self, king, target, moves);
+            } else {
+                evasions(self, king, checkers, moves);
+                moves.retain(|m| m.is_capture());
+            }
+
+            let blockers = slider_blockers(self.board(), self.them(), king);
+            if blockers.any() || has_ep {
+                moves.retain(|m| is_safe(self, king, *m, blockers));
+            }
+        })
+    }
+
     fn castling_moves(&self, side: CastlingSide) -> MoveList {
         build_move_list((), move |(), moves| {
             let king = self
@@ -2323,6 +2351,12 @@ pub(crate) mod variant {
             self.pockets.get_mut(turn)
         }
 
+        /// Local patch (bughouse engine): the board moves (no drops), as
+        /// they appear at the start of `legal_moves()`.
+        pub fn board_moves(&self) -> MoveList {
+            self.chess.legal_moves()
+        }
+
         /// Local patch (bughouse engine): mutable access to the pockets,
         /// skipping the `to_setup` / `from_setup` round trip. The caller
         /// keeps the position valid.
@@ -2517,6 +2551,10 @@ pub(crate) mod variant {
                     }
                 }
             })
+        }
+
+        fn capture_moves(&self) -> MoveList {
+            self.chess.capture_moves()
         }
 
         fn castling_moves(&self, side: CastlingSide) -> MoveList {

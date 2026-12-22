@@ -554,6 +554,22 @@ fn victim_value(role: Role) -> i32 {
     }
 }
 
+/// The legal captures for the seat to move, in the order filtering `legal_moves()` gives them
+/// (sorting is stable, so the order matters for identical results), without generating drops and
+/// quiet moves.
+fn capture_moves(game: &Game) -> MoveList {
+    if game.result.is_some() {
+        return MoveList::new();
+    }
+    let (idx, _) = game.seat_to_move();
+    let captures = game.boards[idx].capture_moves();
+    debug_assert_eq!(
+        captures.as_slice(),
+        game.legal_moves().into_iter().filter(is_capture).collect::<MoveList>().as_slice()
+    );
+    captures
+}
+
 fn is_capture(m: &Move) -> bool {
     matches!(m, Move::Normal { capture: Some(_), .. } | Move::EnPassant { .. })
 }
@@ -880,7 +896,7 @@ fn quiescence(
     if qply >= QUIESCENCE_PLIES {
         return Ok(ctx.static_eval(game));
     }
-    let mut captures: MoveList = game.legal_moves().into_iter().filter(is_capture).collect();
+    let mut captures = capture_moves(game);
     if captures.is_empty() {
         return Ok(ctx.static_eval(game));
     }
@@ -1018,7 +1034,7 @@ fn quiescence_sp(
     if reply_owed && !is_reply && !game.capture_pending[idx] {
         return Ok(best);
     }
-    let mut captures: MoveList = game.legal_moves().into_iter().filter(is_capture).collect();
+    let mut captures = capture_moves(game);
     order_captures(&mut captures);
     let qkiller = if ctx.opts.killers { ctx.heur.qkillers[ply as usize] } else { 0 };
     if qkiller != 0 {
@@ -1090,26 +1106,7 @@ fn quiet_checks(
     let pos = &game.boards[idx];
     let us = pos.turn();
     let Some(king) = pos.board().king_of(!us) else { return Ok(best) };
-    for m in game.legal_moves() {
-        if is_capture(&m) {
-            continue;
-        }
-        // Cheap filter before the full push: a drop checks only by its own attack; a board move
-        // is played on a copy of this board alone.
-        let checks_king = match m {
-            Move::Put { role, to } => {
-                let occ = pos.board().occupied() | shakmaty::Bitboard::from(to);
-                shakmaty::attacks::attacks(to, shakmaty::Piece { color: us, role }, occ).contains(king)
-            }
-            _ => {
-                let mut copy = pos.clone();
-                copy.play_unchecked(m);
-                copy.is_check()
-            }
-        };
-        if !checks_king {
-            continue;
-        }
+    for m in checking_candidates(pos, king) {
         let child = game.push(m);
         let mates = child.result.is_some();
         if !mates {
@@ -1142,6 +1139,58 @@ fn quiet_checks(
         }
     }
     Ok(best)
+}
+
+/// The non-capturing moves of `pos` (side to move not in check) that give check: board moves
+/// filtered by `gives_check`, then drops onto the squares from which the dropped piece attacks
+/// `king`, in the order `legal_moves()` lists them.
+fn checking_candidates(pos: &Crazyhouse, king: shakmaty::Square) -> MoveList {
+    use shakmaty::{attacks::attacks, Bitboard, Piece};
+    let us = pos.turn();
+    let mut out = MoveList::new();
+    for m in pos.board_moves() {
+        if !is_capture(&m) && gives_check(pos, &m) {
+            out.push(m);
+        }
+    }
+    let occ = pos.board().occupied();
+    let empty = !occ;
+    let pocket = pos.pockets().expect("crazyhouse")[us];
+    // A piece dropped on `to` attacks the king exactly when the same piece of the other colour on
+    // the king's square attacks `to` (the drop square never blocks its own line).
+    let roles = [Role::Knight, Role::Bishop, Role::Rook, Role::Queen];
+    let squares = roles.map(|role| {
+        if pocket[role] > 0 { attacks(king, Piece { color: us, role }, occ) & empty } else { Bitboard::EMPTY }
+    });
+    for to in squares.iter().fold(Bitboard::EMPTY, |a, b| a | *b) {
+        for (role, sq) in roles.iter().zip(squares.iter()) {
+            if sq.contains(to) {
+                out.push(Move::Put { role: *role, to });
+            }
+        }
+    }
+    if pocket[Role::Pawn] > 0 {
+        let sq = attacks(king, Piece { color: !us, role: Role::Pawn }, occ) & empty & !Bitboard::BACKRANKS;
+        for to in sq {
+            out.push(Move::Put { role: Role::Pawn, to });
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        let old: Vec<Move> = pos
+            .legal_moves()
+            .into_iter()
+            .filter(|m| {
+                !is_capture(m) && {
+                    let mut copy = pos.clone();
+                    copy.play_unchecked(*m);
+                    copy.is_check()
+                }
+            })
+            .collect();
+        debug_assert_eq!(out.as_slice(), old.as_slice());
+    }
+    out
 }
 
 /// A capture by a piece worth more than its victim onto a square the opponent defends. The
