@@ -41,3 +41,26 @@ fn fast_eval_matches_reference() {
     }
     assert!(checked >= 40_000);
 }
+
+/// `evaluate` caches per-board terms by board hash; it must equal the uncached evaluation, also
+/// on children of each position (one board unchanged, so cache hits) and on a second pass.
+#[test]
+fn cached_eval_matches_uncached() {
+    use bughouse_uci::eval::evaluate;
+    let games = random_positions(1500, 0xCAC4E);
+    let mut hits_possible = 0;
+    for pass in 0..2 {
+        for g in &games {
+            assert_eq!(evaluate(g), evaluate_with(g, &Weights::DEFAULT), "pass {pass}");
+            if g.result.is_some() {
+                continue;
+            }
+            for m in g.legal_moves() {
+                let child = g.push(m);
+                assert_eq!(evaluate(&child), evaluate_with(&child, &Weights::DEFAULT), "pass {pass}");
+                hits_possible += 1;
+            }
+        }
+    }
+    assert!(hits_possible > 10_000);
+}
