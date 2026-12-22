@@ -118,6 +118,12 @@ pub struct Options {
     /// Check extension sized for the seat order: a checking move's child is searched deep enough
     /// that the checked seat's reply is in the main search. Capped per line.
     pub check_ext: bool,
+    /// Stand-pat quiescence, not in check: skip captures whose static exchange evaluation on
+    /// that board is negative (a full swap-off, unlike `qsee`'s first-recapture test).
+    pub see: bool,
+    /// Stand-pat quiescence: probe the TT for cutoffs and a first capture, and store results at
+    /// depth 0, at nodes past the first quiescence ply with no reply pending.
+    pub qtt: bool,
 }
 
 /// How quiescence treats the side to move's option of not capturing.
@@ -155,6 +161,8 @@ impl Default for Options {
             lmp: true,
             check_order: false,
             check_ext: false,
+            see: false,
+            qtt: false,
         }
     }
 }
@@ -183,13 +191,15 @@ impl Options {
             lmp: false,
             check_order: false,
             check_ext: false,
+            see: Options::default().see,
+            qtt: false,
         }
     }
 
     /// Defaults without anything that changes the fixed-depth minimax value (reductions,
     /// pruning, extensions): what the exactness tests compare with `plain`.
     pub fn exact() -> Self {
-        Options { lmr: false, lmr_grade: false, lmp: false, check_ext: false, ..Options::default() }
+        Options { lmr: false, lmr_grade: false, lmp: false, check_ext: false, see: false, qtt: false, ..Options::default() }
     }
 
     /// Parse a comma-separated list such as "notr,nopvs" or "plain" on top of the defaults.
@@ -239,6 +249,10 @@ impl Options {
                 "nocheckorder" => o.check_order = false,
                 "checkext" => o.check_ext = true,
                 "nocheckext" => o.check_ext = false,
+                "see" => o.see = true,
+                "nosee" => o.see = false,
+                "qtt" => o.qtt = true,
+                "noqtt" => o.qtt = false,
                 other => return Err(format!("unknown search option {other}")),
             }
         }
@@ -554,6 +568,22 @@ fn victim_value(role: Role) -> i32 {
     }
 }
 
+/// The legal captures for the seat to move, in the order filtering `legal_moves()` gives them
+/// (sorting is stable, so the order matters for identical results), without generating drops and
+/// quiet moves.
+fn capture_moves(game: &Game) -> MoveList {
+    if game.result.is_some() {
+        return MoveList::new();
+    }
+    let (idx, _) = game.seat_to_move();
+    let captures = game.boards[idx].capture_moves();
+    debug_assert_eq!(
+        captures.as_slice(),
+        game.legal_moves().into_iter().filter(is_capture).collect::<MoveList>().as_slice()
+    );
+    captures
+}
+
 fn is_capture(m: &Move) -> bool {
     matches!(m, Move::Normal { capture: Some(_), .. } | Move::EnPassant { .. })
 }
@@ -562,10 +592,33 @@ fn is_quiet(m: &Move) -> bool {
     !is_capture(m) && m.promotion().is_none()
 }
 
+/// `sort_by_cached_key` (each key computed once, ties kept in order) without its heap allocation
+/// for lists of up to 64 moves: (key, index) pairs are sorted in a stack array.
+fn sort_moves_by_key(moves: &mut MoveList, mut key: impl FnMut(&Move) -> i32) {
+    let n = moves.len();
+    if n < 2 {
+        return;
+    }
+    if n > 64 {
+        moves.sort_by_cached_key(key);
+        return;
+    }
+    let mut keyed = [0i64; 64];
+    for (slot, (i, m)) in keyed.iter_mut().zip(moves.iter().enumerate()) {
+        *slot = (i64::from(key(m)) << 8) | i as i64;
+    }
+    let keyed = &mut keyed[..n];
+    keyed.sort_unstable();
+    let old = moves.clone();
+    for (slot, k) in moves.iter_mut().zip(keyed.iter()) {
+        *slot = old[(k & 0xff) as usize];
+    }
+}
+
 /// Captures first, ordered by victim value. Drops last. Used at the root and when no heuristics
 /// apply.
 fn order(moves: &mut MoveList) {
-    moves.sort_by_cached_key(|m| match m {
+    sort_moves_by_key(moves, |m| match m {
         Move::Normal { capture: Some(role), .. } => -victim_value(*role),
         Move::EnPassant { .. } => -1,
         Move::Put { .. } => 1,
@@ -575,7 +628,7 @@ fn order(moves: &mut MoveList) {
 
 /// Captures by victim value, then cheaper attacker first (MVV-LVA). Quiescence order.
 fn order_captures(moves: &mut MoveList) {
-    moves.sort_by_cached_key(|m| -capture_score(m));
+    sort_moves_by_key(moves, |m| -capture_score(m));
 }
 
 fn capture_score(m: &Move) -> i32 {
@@ -638,7 +691,7 @@ fn order_full(moves: &mut MoveList, tt_move: u16, phase: u8, ply: i32, pos: &Cra
     let killers = if ctx.opts.killers { ctx.heur.killers[ply as usize] } else { [0, 0] };
     let use_history = ctx.opts.history;
     let check_order = ctx.opts.check_order;
-    moves.sort_by_cached_key(|m| {
+    sort_moves_by_key(moves, |m| {
         let code = encode_move(m);
         let score = if code == tt_move && tt_move != 0 {
             SCORE_TT
@@ -880,7 +933,7 @@ fn quiescence(
     if qply >= QUIESCENCE_PLIES {
         return Ok(ctx.static_eval(game));
     }
-    let mut captures: MoveList = game.legal_moves().into_iter().filter(is_capture).collect();
+    let mut captures = capture_moves(game);
     if captures.is_empty() {
         return Ok(ctx.static_eval(game));
     }
@@ -934,6 +987,57 @@ fn quiescence_sp(
     if qply >= QS_PLIES {
         return Ok(ctx.static_eval(game));
     }
+    let maximise = game.team_to_move() == 1;
+    let (idx, _) = game.seat_to_move();
+    // `qtt`: only where the node's value depends on the position alone (no pending replies, not
+    // the first ply with its quiet checks, no pass mode).
+    let use_tt = ctx.opts.qtt && qply > 0 && pending == 0 && ctx.opts.qmode != QMode::Pass;
+    let hash = if use_tt { game.hash() } else { 0 };
+    let mut tt_move = 0u16;
+    if use_tt {
+        if let Some(e) = ctx.tt.probe(hash) {
+            tt_move = e.mv;
+            let s = score_from_tt(e.score, ply);
+            match e.bound {
+                Bound::Exact => return Ok(s),
+                Bound::Lower if s >= beta => return Ok(s),
+                Bound::Upper if s <= alpha => return Ok(s),
+                _ => {}
+            }
+        }
+    }
+    if use_tt {
+        let (alpha0, beta0) = (alpha, beta);
+        let mut best_move = 0u16;
+        let best = quiescence_sp_body(game, alpha, beta, ply, qply, pending, tt_move, &mut best_move, ctx)?;
+        let bound = if best <= alpha0 {
+            Bound::Upper
+        } else if best >= beta0 {
+            Bound::Lower
+        } else {
+            Bound::Exact
+        };
+        ctx.tt.store(hash, TtEntry { score: score_to_tt(best, ply), depth: 0, bound, mv: best_move });
+        return Ok(best);
+    }
+    let mut unused = 0u16;
+    quiescence_sp_body(game, alpha, beta, ply, qply, pending, 0, &mut unused, ctx)
+}
+
+/// `quiescence_sp` after the terminal and TT checks. `best_move` gets the capture that raised
+/// the bound or cut off, if any (for `qtt`).
+#[allow(clippy::too_many_arguments)]
+fn quiescence_sp_body(
+    game: &Game,
+    mut alpha: i32,
+    mut beta: i32,
+    ply: i32,
+    qply: u32,
+    pending: u8,
+    tt_move: u16,
+    best_move: &mut u16,
+    ctx: &mut Ctx,
+) -> Result<i32, Stopped> {
     let maximise = game.team_to_move() == 1;
     let (idx, _) = game.seat_to_move();
     // `qreply`: boards whose next seat has not moved yet in quiescence. This seat clears its own.
@@ -1018,7 +1122,7 @@ fn quiescence_sp(
     if reply_owed && !is_reply && !game.capture_pending[idx] {
         return Ok(best);
     }
-    let mut captures: MoveList = game.legal_moves().into_iter().filter(is_capture).collect();
+    let mut captures = capture_moves(game);
     order_captures(&mut captures);
     let qkiller = if ctx.opts.killers { ctx.heur.qkillers[ply as usize] } else { 0 };
     if qkiller != 0 {
@@ -1026,12 +1130,22 @@ fn quiescence_sp(
             captures[..=pos].rotate_right(1);
         }
     }
-    let prune_losing = ctx.opts.qsee && !game.boards[idx].is_check();
+    if tt_move != 0 {
+        if let Some(pos) = captures.iter().position(|m| encode_move(m) == tt_move) {
+            captures[..=pos].rotate_right(1);
+        }
+    }
+    let in_check = game.boards[idx].is_check();
+    let prune_losing = ctx.opts.qsee && !in_check;
+    let prune_see = ctx.opts.see && !in_check;
     // Delta pruning bounds the gain by this one capture, which holds only if the opponent moves
     // next. If the partner moves next (SYM, MIX), it may add its own capture: no delta pruning.
     let static_eval = if game.next_team() == game.team_to_move() { None } else { static_eval };
     for m in captures {
         if prune_losing && obviously_losing(&game.boards[idx], &m) {
+            continue;
+        }
+        if prune_see && see(&game.boards[idx], &m) < 0 {
             continue;
         }
         if let (true, Some(s)) = (ctx.opts.delta, static_eval) {
@@ -1049,6 +1163,9 @@ fn quiescence_sp(
         }
         let child = game.push(m);
         let score = quiescence_sp(&child, alpha, beta, ply + 1, qply + 1, child_pending, ctx)?;
+        if (maximise && score > alpha) || (!maximise && score < beta) {
+            *best_move = encode_move(&m);
+        }
         if maximise {
             best = best.max(score);
             alpha = alpha.max(best);
@@ -1090,26 +1207,7 @@ fn quiet_checks(
     let pos = &game.boards[idx];
     let us = pos.turn();
     let Some(king) = pos.board().king_of(!us) else { return Ok(best) };
-    for m in game.legal_moves() {
-        if is_capture(&m) {
-            continue;
-        }
-        // Cheap filter before the full push: a drop checks only by its own attack; a board move
-        // is played on a copy of this board alone.
-        let checks_king = match m {
-            Move::Put { role, to } => {
-                let occ = pos.board().occupied() | shakmaty::Bitboard::from(to);
-                shakmaty::attacks::attacks(to, shakmaty::Piece { color: us, role }, occ).contains(king)
-            }
-            _ => {
-                let mut copy = pos.clone();
-                copy.play_unchecked(m);
-                copy.is_check()
-            }
-        };
-        if !checks_king {
-            continue;
-        }
+    for m in checking_candidates(pos, king) {
         let child = game.push(m);
         let mates = child.result.is_some();
         if !mates {
@@ -1142,6 +1240,100 @@ fn quiet_checks(
         }
     }
     Ok(best)
+}
+
+/// The non-capturing moves of `pos` (side to move not in check) that give check: board moves
+/// filtered by `gives_check`, then drops onto the squares from which the dropped piece attacks
+/// `king`, in the order `legal_moves()` lists them.
+fn checking_candidates(pos: &Crazyhouse, king: shakmaty::Square) -> MoveList {
+    use shakmaty::{attacks::attacks, Bitboard, Piece};
+    let us = pos.turn();
+    let mut out = MoveList::new();
+    for m in pos.board_moves() {
+        if !is_capture(&m) && gives_check(pos, &m) {
+            out.push(m);
+        }
+    }
+    let occ = pos.board().occupied();
+    let empty = !occ;
+    let pocket = pos.pockets().expect("crazyhouse")[us];
+    // A piece dropped on `to` attacks the king exactly when the same piece of the other colour on
+    // the king's square attacks `to` (the drop square never blocks its own line).
+    let roles = [Role::Knight, Role::Bishop, Role::Rook, Role::Queen];
+    let squares = roles.map(|role| {
+        if pocket[role] > 0 { attacks(king, Piece { color: us, role }, occ) & empty } else { Bitboard::EMPTY }
+    });
+    for to in squares.iter().fold(Bitboard::EMPTY, |a, b| a | *b) {
+        for (role, sq) in roles.iter().zip(squares.iter()) {
+            if sq.contains(to) {
+                out.push(Move::Put { role: *role, to });
+            }
+        }
+    }
+    if pocket[Role::Pawn] > 0 {
+        let sq = attacks(king, Piece { color: !us, role: Role::Pawn }, occ) & empty & !Bitboard::BACKRANKS;
+        for to in sq {
+            out.push(Move::Put { role: Role::Pawn, to });
+        }
+    }
+    #[cfg(debug_assertions)]
+    {
+        let old: Vec<Move> = pos
+            .legal_moves()
+            .into_iter()
+            .filter(|m| {
+                !is_capture(m) && {
+                    let mut copy = pos.clone();
+                    copy.play_unchecked(*m);
+                    copy.is_check()
+                }
+            })
+            .collect();
+        debug_assert_eq!(out.as_slice(), old.as_slice());
+    }
+    out
+}
+
+/// Static exchange evaluation of a capture on this board alone: the material balance (victim
+/// values, pawn 100) of the best swap-off on the target square, each side free to stop. Captured
+/// pieces really go to a partner's pocket; that doubles every term alike, so the sign is the same.
+/// Pins are ignored. En passant and drops count as 0.
+fn see(pos: &Crazyhouse, m: &Move) -> i32 {
+    use shakmaty::Bitboard;
+    let Move::Normal { role, from, to, capture, promotion } = *m else { return 0 };
+    let b = pos.board();
+    let value = |r: Role| if r == Role::King { 20_000 } else { victim_value(r) };
+    let mut occ = b.occupied() ^ Bitboard::from(from);
+    let mut gain = [0i32; 34];
+    gain[0] = capture.map_or(0, victim_value) + promotion.map_or(0, |p| victim_value(p) - 100);
+    let mut on_square = value(promotion.unwrap_or(role));
+    let mut side = !pos.turn();
+    let mut d = 0;
+    loop {
+        let attackers = b.attacks_to(to, side, occ) & occ;
+        if attackers.is_empty() {
+            break;
+        }
+        let Some((sq, r)) = [Role::Pawn, Role::Knight, Role::Bishop, Role::Rook, Role::Queen, Role::King]
+            .into_iter()
+            .find_map(|r| (attackers & b.by_role(r)).first().map(|sq| (sq, r)))
+        else {
+            break;
+        };
+        d += 1;
+        gain[d] = on_square - gain[d - 1];
+        if (-gain[d - 1]).max(gain[d]) < 0 || d == 32 {
+            break;
+        }
+        on_square = value(r);
+        occ ^= Bitboard::from(sq);
+        side = !side;
+    }
+    while d > 0 {
+        gain[d - 1] = -(-gain[d - 1]).max(gain[d]);
+        d -= 1;
+    }
+    gain[0]
 }
 
 /// A capture by a piece worth more than its victim onto a square the opponent defends. The
