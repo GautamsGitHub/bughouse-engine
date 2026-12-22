@@ -9,6 +9,8 @@
 //! Parallelism is at the root only: threads share one atomic bound and take root moves from a
 //! shared counter. The best move and its score are shared under a mutex. The transposition table
 //! is shared by all threads with lockless entries; killers and history are per thread.
+//! With `Options::lazy_smp` (off by default) threads instead run independent iterative deepening
+//! on the shared table (see `lazy_smp`).
 //!
 //! Quiescence (see `QMode`) searches captures with a stand-pat: the side to move's team may stop at
 //! the static score, so at a team 1 node it raises alpha and at a team 2 node it lowers beta.

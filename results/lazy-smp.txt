@@ -1,0 +1,52 @@
+Lazy SMP behind option `lazysmp` (depth wave 2, agent T2, 2026-12-22)
+====================================================================
+
+Verdict: lazysmp at 4 threads LOSES to the current root split at 4 threads:
+-47 Elo [-106, +10] paired, 60 pairs. Default stays OFF.
+
+Design (src/search.rs)
+----------------------
+- search_with does the setup as before (legal moves, tt.new_search), then:
+  - option off or threads == 1: calls iterate(), which is the old iterative-deepening loop
+    moved into its own function and given a `depth_offset` argument (0 here, so the code path
+    is unchanged);
+  - lazysmp and threads > 1: calls lazy_smp(). It starts threads-1 persistent helpers in one
+    thread::scope. Each helper runs iterate() with 1 thread and its own Heuristics and root
+    order (node-count ordering) on the shared TT, with no barrier between depths. Odd helpers
+    use depth_offset 1, so they run one ply ahead (Cheng style). Helpers get their own
+    Control: their own stop flag, no deadline, the same eval.
+    The main thread runs iterate() with the caller's Control and on_depth and owns the result
+    (thread 0's result; no voting). When it returns it sets the helpers' stop flag.
+    The result's nodes/qnodes include the helpers' nodes; the on_depth info lines show
+    thread 0's nodes only.
+- alphabeta, quiescence, Ctx, Ctx::tick and search_depth are unchanged. Nothing was reused from
+  depth1-threads: a separate Control per helper made an abort field in Ctx unnecessary.
+- bench: BENCH_THREADS (match: threads per engine, default 1) and BENCH_HASH_MB (search, detail,
+  match: TT size, default 16). Documented in the bench.rs header.
+
+1-thread identity (master binary at fb39d94 vs this branch)
+-----------------------------------------------------------
+`bench detail bench/positions10.txt {5,6} 1`, default and BENCH_OPTS=lazysmp: per-position
+best move, score, nodes, seldepth and qnodes are identical to master (only the time column
+differs). Totals: d5 432,537 nodes; d6 1,468,874 nodes.
+
+Time-to-depth (positions10, 4 threads, 64 MB, two rounds; information only)
+--------------------------------------------------------------------------
+                  root split (default)          lazysmp
+d6  r1 / r2       0.836 / 0.735 s  1.65M/1.56M  0.965 / 0.958 s  2.29M/2.47M nodes
+d7  r1 / r2       2.145 / 2.122 s  4.51M/4.57M  2.585 / 2.349 s  6.71M/6.78M nodes
+Lazy SMP is about 1.1-1.3x slower to a fixed depth (expected). These root-split times are
+higher than the 0.54 s / 1.55 s quoted for 16 MB. The 64 MB table is allocated and zeroed
+per position, which probably accounts for the difference (not checked).
+
+Match
+-----
+BENCH_THREADS=4 BENCH_HASH_MB=64 bench match openings/balanced1000.txt 120 100 2 300 lazysmp default
+100 ms/move, 4 threads per engine, 2 workers (8 search threads at most, the approved limit), 9 min.
+  A lazysmp vs B default: W 52 D 0 L 68, score 0.433 +/- 0.089, Elo -47 [-112, +15]
+  paired: 60 pairs, penta [17, 0, 34, 0, 9], score 0.433 +/- 0.082, Elo -47 [-106, +10]
+Not positive. The point estimate is negative, but the interval includes 0.
+
+Possible next steps, if anyone revisits this: more helper diversity (skip tables, perturbed
+root order), voting across threads for the reported move, or a larger TT. At 4 threads the
+root split's 2.5x looks hard to beat with plain Lazy SMP in this engine.
