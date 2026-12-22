@@ -118,6 +118,10 @@ pub struct Options {
     /// Check extension sized for the seat order: a checking move's child is searched deep enough
     /// that the checked seat's reply is in the main search. Capped per line.
     pub check_ext: bool,
+    /// Lazy SMP (with threads > 1): every thread runs its own iterative deepening on the shared
+    /// TT instead of splitting root moves; thread 0 reports. Off by default
+    /// (results/lazy-smp.txt).
+    pub lazy_smp: bool,
 }
 
 /// How quiescence treats the side to move's option of not capturing.
@@ -155,6 +159,7 @@ impl Default for Options {
             lmp: true,
             check_order: false,
             check_ext: false,
+            lazy_smp: false,
         }
     }
 }
@@ -183,6 +188,7 @@ impl Options {
             lmp: false,
             check_order: false,
             check_ext: false,
+            lazy_smp: false,
         }
     }
 
@@ -239,6 +245,8 @@ impl Options {
                 "nocheckorder" => o.check_order = false,
                 "checkext" => o.check_ext = true,
                 "nocheckext" => o.check_ext = false,
+                "lazysmp" => o.lazy_smp = true,
+                "nolazysmp" => o.lazy_smp = false,
                 other => return Err(format!("unknown search option {other}")),
             }
         }
@@ -1314,18 +1322,78 @@ pub fn search_with(
     control: &Control,
     opts: Options,
     tt: &TranspositionTable,
-    mut on_depth: impl FnMut(&SearchResult),
+    on_depth: impl FnMut(&SearchResult),
 ) -> SearchResult {
-    let mut best = SearchResult { best: None, score: 0, depth: 0, seldepth: 0, nodes: 0, qnodes: 0 };
+    let best = SearchResult { best: None, score: 0, depth: 0, seldepth: 0, nodes: 0, qnodes: 0 };
     if game.result.is_some() {
         return best;
     }
-    let mut root_moves = game.legal_moves();
+    let root_moves = game.legal_moves();
     if root_moves.is_empty() {
         return best;
     }
     tt.new_search();
     let threads = threads.max(1);
+    if opts.lazy_smp && threads > 1 {
+        return lazy_smp(game, root_moves, max_depth, threads, control, opts, tt, on_depth);
+    }
+    iterate(game, root_moves, max_depth, threads, 0, control, opts, tt, on_depth)
+}
+
+/// Lazy SMP: `threads - 1` helpers each run their own iterative deepening (one thread each, own
+/// killers/history/root order) on the shared TT, with no barrier between depths. Odd helpers
+/// search one ply deeper than their iteration number, so they run ahead and fill the TT for the
+/// main thread. The main thread (the caller) owns time control, `on_depth` and the result; when
+/// it finishes it stops the helpers. The result's node counts include the helpers' nodes.
+#[allow(clippy::too_many_arguments)]
+fn lazy_smp(
+    game: &Game,
+    root_moves: MoveList,
+    max_depth: u32,
+    threads: usize,
+    control: &Control,
+    opts: Options,
+    tt: &TranspositionTable,
+    on_depth: impl FnMut(&SearchResult),
+) -> SearchResult {
+    let helper_stop = AtomicBool::new(false);
+    // Helpers have no deadline of their own: the main thread stops them.
+    let helper_control = Control { stop: &helper_stop, deadline: None, eval: control.eval };
+    let (helper_nodes, helper_qnodes) = (AtomicU64::new(0), AtomicU64::new(0));
+    let mut result = std::thread::scope(|scope| {
+        for k in 1..threads {
+            let (root_moves, helper_control) = (root_moves.clone(), &helper_control);
+            let (helper_nodes, helper_qnodes) = (&helper_nodes, &helper_qnodes);
+            scope.spawn(move || {
+                let offset = (k % 2) as u32;
+                let r = iterate(game, root_moves, max_depth, 1, offset, helper_control, opts, tt, |_| {});
+                helper_nodes.fetch_add(r.nodes, Ordering::Relaxed);
+                helper_qnodes.fetch_add(r.qnodes, Ordering::Relaxed);
+            });
+        }
+        let r = iterate(game, root_moves.clone(), max_depth, 1, 0, control, opts, tt, on_depth);
+        helper_stop.store(true, Ordering::Relaxed);
+        r
+    });
+    result.nodes += helper_nodes.load(Ordering::Relaxed);
+    result.qnodes += helper_qnodes.load(Ordering::Relaxed);
+    result
+}
+
+/// The iterative-deepening loop: iteration `depth` searches to `depth + depth_offset`.
+#[allow(clippy::too_many_arguments)]
+fn iterate(
+    game: &Game,
+    mut root_moves: MoveList,
+    max_depth: u32,
+    threads: usize,
+    depth_offset: u32,
+    control: &Control,
+    opts: Options,
+    tt: &TranspositionTable,
+    mut on_depth: impl FnMut(&SearchResult),
+) -> SearchResult {
+    let mut best = SearchResult { best: None, score: 0, depth: 0, seldepth: 0, nodes: 0, qnodes: 0 };
     let mut heuristics: Vec<Heuristics> = (0..threads).map(|_| Heuristics::new()).collect();
     let mut total_nodes = 0u64;
     let mut total_qnodes = 0u64;
@@ -1333,7 +1401,8 @@ pub fn search_with(
     order(&mut root_moves);
     let mut root_nodes: Option<Vec<u64>> = None;
     let mut order_best: Option<Move> = None;
-    for depth in 1..=max_depth {
+    for iteration in 1..=max_depth {
+        let depth = iteration + depth_offset;
         // Order root moves by the effort they took last iteration (a refuted move is usually
         // cheap), then put the previous best move first.
         if let (true, Some(counts)) = (opts.root_order, root_nodes.take()) {
