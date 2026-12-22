@@ -18,10 +18,7 @@
 //! There is deliberately no null-move or futility pruning: passing is not free in bughouse (the
 //! partner board keeps moving and pockets fill up), and quiet moves can change material through
 //! drops and handovers. Selectivity comes from graded LMR and late-move pruning of quiet
-//! non-checking moves at depth 1-2 (`lmr_grade`, `lmp`). At the second node of a same-team pair
-//! (SYM/MIX: the previous mover was a teammate, so no cutoff could happen in between and the pair
-//! branches like one ply with ~b^2 moves) LMP at depth 1 is tighter and LMR two plies larger
-//! (`pair`; never fires under SKEW).
+//! non-checking moves at depth 1-2 (`lmr_grade`, `lmp`).
 //! Futility and reverse futility exist as options (`futility`, `rfp`), off by default: reverse
 //! futility misses drop tactics, and futility with margins generous enough to keep the tactics
 //! saves too little (results/prune-round2.txt).
@@ -149,8 +146,7 @@ pub struct Options {
     /// Same-team pairs (SYM/MIX orders): at a node whose mover is on the same team as the
     /// previous mover, alpha-beta cannot cut between the two plies, so the pair branches like one
     /// ply with ~b^2 moves. There, use the tighter `pair_lmp` thresholds and `pair_lmr` extra
-    /// plies of reduction. Never applies under SKEW. On by default (results/pair-selectivity.txt:
-    /// 1.65x faster to depth 7, deep tactics at the same depth, +35 at 80 ms).
+    /// plies of reduction. Never applies under SKEW.
     pub pair: bool,
     /// `pair`: LMP thresholds by depth at the second node of a pair (0 = fall back to
     /// `lmp_count`). Words plmp1=N, plmp2=N, plmp3=N.
@@ -205,7 +201,7 @@ impl Default for Options {
             rfp: false,
             rfp_depth: 2,
             rfp_margin: 300,
-            pair: true,
+            pair: false,
             pair_lmp: [0, 4, 14, 0],
             pair_lmr: 2,
             pair_quiet: false,
