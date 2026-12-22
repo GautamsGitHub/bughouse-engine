@@ -1,0 +1,59 @@
+Wave 3, agent S2: second round of selectivity (branch wave3-prune, 2026-12-22)
+===============================================================================
+Verdict: no default change. Every setting that saves >= 1.3x either loses a tactic
+(smothered-3 needs d10 instead of d9, or a qchecks miss) or, for the one combination that kept
+the deep tactics, the match was negative. Options are kept (all off) for later rounds, e.g. after
+eval gets cheaper (futility/rfp pay a static eval per depth 1-2 node).
+
+New options (Options::parse; all off in default and exact):
+  futility / nofutility   depth 1-2, not in check, ply > 0: skip quiet non-checking non-killer moves
+                          (not the first move) when static + margin cannot reach the side to move's
+                          bound (maximise: static+m <= alpha; minimise: static-m >= beta). The
+                          optimistic score static+-m is folded into `best` so a fail-low stays a bound.
+  fut1=N, fut2=N          futility margins (default 250, 500)
+  rfp / norfp             reverse futility: depth <= rfpdepth, not in check, ply > 0: return
+                          static -+ rfpmargin*depth when it beats beta / alpha by that much.
+  rfpdepth=N, rfpmargin=N (default 2, 300)
+  lmp1=N, lmp2=N, lmp3=N  LMP move-count thresholds by depth (default 10, 22, 0 = off at depth 3)
+  lmrdiv=N                graded-LMR divisor in hundredths (default 225)
+Default options give exactly master's node counts.
+
+Nodes and time to depth, bench detail positions10, 1 thread, 16 MB (agent E benchmarking
+concurrently; nodes exact, times +-10%):
+options                                           d6 nodes   time    d7 nodes   time
+default (= master)                               1,468,874  0.95s  4,332,115  2.76s
+lmp1=8,lmp2=16                                   1,172,125  0.84s  4,161,817  2.79s
+lmp3=34                                          1,505,410  0.97s
+lmrdiv=200                                       1,353,532  0.87s
+lmrdiv=175                                       1,301,454  0.82s  3,842,795  2.54s
+lmrdiv=150                                                         3,629,218  2.26s
+futility (250/500)                                 991,946  0.79s  3,380,763  2.66s
+rfp (2 plies, 300)                               1,156,851  0.77s  3,542,295  2.53s
+futility,lmp1=8,lmp2=16,lmrdiv=175                                 2,494,044  1.85s
+futility,lmp1=8,lmp2=16,lmrdiv=175,rfp                             1,761,616  1.44s
+futility,fut1=400,fut2=800                                         3,494,180  2.84s
+futility,fut1=400,fut2=800,rfp                                     2,495,769  1.89s
+futility,fut1=400,fut2=800,rfp,lmrdiv=200                          2,322,598  1.80s
+futility,fut1=400,fut2=800,rfp,rfpmargin=500       701,739  0.64s  2,854,452  2.49s
+futility,fut1=400,fut2=800,rfp,rfpdepth=1          725,709  0.66s  2,598,699  2.15s  (1.67x nodes)
+futility,fut1=400,fut2=800,lmrdiv=200              891,771  0.86s  3,594,693  3.24s
+
+Deep tactics (tests/deep_tactics.rs survey, first depth solved; master: smothered d9, backrank d9,
+open-king d4, knight-fork d4, pawn-shield d4):
+  smothered-3 needs d10 with: lmp1=8,lmp2=16 / lmrdiv=175 / futility 250/500 (d11!) / any combo of
+    these. It stays d9 with: rfp, lmrdiv=200, futility 400/800 (+rfp, +lmrdiv=200, +rfpdepth=1).
+  open-king-drops needs d5 with rfp at depth 2 (margin 300); d4 with rfpdepth=1 or rfpmargin=500.
+  Others unchanged everywhere.
+Shallow tactics (tests/qchecks.rs, new test pruning_round2_options_still_solve_all):
+  futility, futility 400/800, futility 400/800 + lmrdiv=200: 7/7 both orders.
+  Any set with rfp (incl. rfpdepth=1): misses rook-drop-attack-black under SKEW -> rfp is out,
+  as the module comment predicted (the side to move cannot be assumed to hold the static score).
+
+Match (bench match openings/balanced1000.txt 120 80 4 300 A default), A =
+futility,fut1=400,fut2=800,rfp,rfpdepth=1 (the best by speed that kept the deep tactics; chosen
+before its qchecks miss was found): stopped after 77 games at W 35 D 0 L 42 (46%, about -32 Elo,
+no interval; it was killed once rfp failed qchecks). No match was run for the futility-only set,
+since it is only 1.2x fewer nodes and no faster in time at d7.
+
+Ideas not tried (budget): lazy static eval (compute only when the first futility candidate comes
+up); candidate 4 (reducing quiet moves on the quiet board).
