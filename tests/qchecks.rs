@@ -170,3 +170,15 @@ fn pruning_round2_options_still_solve_all() {
         }
     }
 }
+
+#[test]
+/// Same-team pair selectivity (`pair`, results/pair-selectivity.txt); a no-op under SKEW.
+fn pair_options_still_solve_all() {
+    for opts in ["pair", "pair,pairquiet"] {
+        for order in ORDERS {
+            for c in CASES {
+                assert!(solves(c, order, opts), "{opts} {order:?} {}", c.name);
+            }
+        }
+    }
+}

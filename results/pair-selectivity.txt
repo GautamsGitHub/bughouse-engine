@@ -1,0 +1,49 @@
+Same-team pair selectivity (agent S3, wave 5), 2026-12-22
+
+Problem: under SYM (A-White, B-White, A-Black, B-Black) the plies go T1 T2 T2 T1 T1 T2 T2 ..., so a
+team usually moves twice in a row (B-White then A-Black, B-Black then A-White). Alpha-beta cannot
+cut between two plies of the same team, so the pair branches like one ply with ~b^2 moves.
+
+Options (src/search.rs):
+  pair/nopair            at the second node of a same-team pair (previous seat in the order is on
+                         the mover's team, ply > 0, not in check): LMP thresholds pair_lmp instead
+                         of lmp_count, and pair_lmr extra plies of graded LMR. Never fires under SKEW
+                         (the previous seat is always the other team), so SKEW is unchanged.
+  plmp1=N plmp2=N plmp3=N  pair LMP thresholds by depth (0 = use lmp_count). Defaults 4, 14, 0
+                         (lmp_count is 10, 22, 0).
+  plmr=N                 extra LMR plies at pair nodes (default 2; still clamped to depth-2).
+  pairquiet/nopairquiet  only apply when the pair's first move was quiet (no capture, promotion,
+                         check). Default off: it halved the saving and bought no tactics.
+  exact and plain turn pair off.
+
+Nodes and time, bench detail, 1 thread, 16 MB (machine otherwise idle; times +-5%):
+options                                         p10 d6            p10 d7             p40 d6
+default (master)                                1,468,874 0.73s   4,332,115 2.09-2.18s  6,200,595 3.20s
+pair,plmp1=6,plmr=1,pairquiet                   1,206,200 0.69s   3,727,428 2.02s
+pair,plmp1=6,plmr=1                               922,809 0.52s   2,856,212 1.53s
+pair,plmp1=4,plmp2=10,plmp3=20,(nopairquiet)      782,235 0.49s   2,284,451 1.30s
+pair,plmp3=20 (plmp1=6)                                           2,719,890 1.44s
+pair,plmp1=4 (plmr=1)                                             2,435,500 1.43s
+pair,plmp1=3 (plmr=1)                                             2,335,045 1.40s
+pair,plmp1=5,plmp2=12,plmp3=24                                    2,364,013 1.34s
+pair (chosen: plmp1=4,plmp2=14,plmr=2)            820,210 0.64s   2,201,959 1.29-1.30s  4,010,374 2.30s
+  -> 1.65x less time to d7 on positions10, 1.55x fewer nodes on positions40 d6.
+plmr alone (1 -> 2) changes little at d6 (reductions are clamped to depth-2) and ~10% at d7.
+
+Deep tactics (tests/deep_tactics.rs survey, first depth solved; master smothered-3 d9,
+backrank-interpose d9, the other three d4):
+  chosen pair set: smothered d9 (1.94M nodes 0.93s, master 2.87M 1.65s), backrank d9, others d4.
+  pair with pairquiet, pair (plmp1=6): all at master depth.
+  Too aggressive (smothered-3 later): any plmp3 (=20: d12, 5/12/24: d12), plmp2=10 (d10),
+  plmp1=3 (d10), plmp1=4,plmp2=10,plmp3=20 (d10). plmp2=12 kept d9. So depth-1 pruning at the
+  second pair node is safe; depth 2-3 pruning loses the mate.
+Shallow tactics: tests/qchecks.rs new test pair_options_still_solve_all ("pair", "pair,pairquiet"),
+  7/7 under SYM and SKEW.
+
+Match: bench match openings/balanced1000-sym.txt 120 80 5 300 pair default
+  A pair vs B default: W 66 D 0 L 54, score 0.550 +/- 0.089, Elo +35 [-27, +99]
+  paired: 60 pairs, penta [12, 0, 30, 0, 18], team1 52%.
+
+Default change (separate commit): pair on. Old behaviour: "nopair".
+Ideas not tried: protecting the first node of a pair (less reduction there); a quiet-board test
+using available checks/captures on the second board (pairquiet, the cheap version, did not pay).
