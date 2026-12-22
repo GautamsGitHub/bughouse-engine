@@ -18,7 +18,10 @@
 //! There is deliberately no null-move or futility pruning: passing is not free in bughouse (the
 //! partner board keeps moving and pockets fill up), and quiet moves can change material through
 //! drops and handovers. Selectivity comes from graded LMR and late-move pruning of quiet
-//! non-checking moves at depth 1-2 (`lmr_grade`, `lmp`).
+//! non-checking moves at depth 1-2 (`lmr_grade`, `lmp`). At the second node of a same-team pair
+//! (SYM/MIX: the previous mover was a teammate, so no cutoff could happen in between and the pair
+//! branches like one ply with ~b^2 moves) LMP at depth 1 is tighter and LMR two plies larger
+//! (`pair`; never fires under SKEW).
 //! Futility and reverse futility exist as options (`futility`, `rfp`), off by default: reverse
 //! futility misses drop tactics, and futility with margins generous enough to keep the tactics
 //! saves too little (results/prune-round2.txt).
@@ -143,6 +146,19 @@ pub struct Options {
     pub rfp: bool,
     pub rfp_depth: u32,
     pub rfp_margin: i32,
+    /// Same-team pairs (SYM/MIX orders): at a node whose mover is on the same team as the
+    /// previous mover, alpha-beta cannot cut between the two plies, so the pair branches like one
+    /// ply with ~b^2 moves. There, use the tighter `pair_lmp` thresholds and `pair_lmr` extra
+    /// plies of reduction. Never applies under SKEW. On by default (results/pair-selectivity.txt:
+    /// 1.65x faster to depth 7, deep tactics at the same depth, +35 at 80 ms).
+    pub pair: bool,
+    /// `pair`: LMP thresholds by depth at the second node of a pair (0 = fall back to
+    /// `lmp_count`). Words plmp1=N, plmp2=N, plmp3=N.
+    pub pair_lmp: [u16; 4],
+    /// `pair`: extra plies of LMR at the second node of a pair. Word plmr=N.
+    pub pair_lmr: u16,
+    /// `pair`: only when the pair's first move was quiet (no capture, promotion or check).
+    pub pair_quiet: bool,
 }
 
 /// How quiescence treats the side to move's option of not capturing.
@@ -189,6 +205,10 @@ impl Default for Options {
             rfp: false,
             rfp_depth: 2,
             rfp_margin: 300,
+            pair: true,
+            pair_lmp: [0, 4, 14, 0],
+            pair_lmr: 2,
+            pair_quiet: false,
         }
     }
 }
@@ -221,6 +241,7 @@ impl Options {
             qtt: false,
             futility: false,
             rfp: false,
+            pair: false,
             ..Options::default()
         }
     }
@@ -228,7 +249,7 @@ impl Options {
     /// Defaults without anything that changes the fixed-depth minimax value (reductions,
     /// pruning, extensions): what the exactness tests compare with `plain`.
     pub fn exact() -> Self {
-        Options { lmr: false, lmr_grade: false, lmp: false, check_ext: false, see: false, qtt: false, futility: false, rfp: false, ..Options::default() }
+        Options { lmr: false, lmr_grade: false, lmp: false, check_ext: false, see: false, qtt: false, futility: false, rfp: false, pair: false, ..Options::default() }
     }
 
     /// Parse a comma-separated list such as "notr,nopvs" or "plain" on top of the defaults.
@@ -286,6 +307,10 @@ impl Options {
                 "nofutility" => o.futility = false,
                 "rfp" => o.rfp = true,
                 "norfp" => o.rfp = false,
+                "pair" => o.pair = true,
+                "nopair" => o.pair = false,
+                "pairquiet" => o.pair_quiet = true,
+                "nopairquiet" => o.pair_quiet = false,
                 other => {
                     let (key, val) = other.split_once('=').ok_or_else(|| format!("unknown search option {other}"))?;
                     let n: i64 = val.parse().map_err(|_| format!("bad number in {other}"))?;
@@ -298,6 +323,10 @@ impl Options {
                         "fut2" => o.fut_margin[2] = n as i32,
                         "rfpdepth" => o.rfp_depth = n as u32,
                         "rfpmargin" => o.rfp_margin = n as i32,
+                        "plmp1" => o.pair_lmp[1] = n as u16,
+                        "plmp2" => o.pair_lmp[2] = n as u16,
+                        "plmp3" => o.pair_lmp[3] = n as u16,
+                        "plmr" => o.pair_lmr = n as u16,
                         _ => return Err(format!("unknown search option {other}")),
                     }
                 }
@@ -488,6 +517,9 @@ pub struct Heuristics {
     /// `check_ext`: plies of check extension used on the line to each ply. Written by the parent
     /// before each child, so it needs no undo (the root's children stay at 0).
     ext_line: Vec<u32>,
+    /// `pair`: whether the move into each ply was quiet (no capture, promotion or check).
+    /// Written by the parent before each child, like `ext_line`.
+    quiet_line: Vec<bool>,
 }
 
 impl Heuristics {
@@ -497,6 +529,7 @@ impl Heuristics {
             qkillers: vec![0; KILLER_PLIES],
             history: vec![0; 4 * 12 * 64],
             ext_line: vec![0; KILLER_PLIES + 1],
+            quiet_line: vec![false; KILLER_PLIES + 1],
         }
     }
 
@@ -827,6 +860,18 @@ fn alphabeta(
     let killers = if ctx.opts.killers { ctx.heur.killers[ply as usize] } else { [0, 0] };
     let in_check = pos.is_check();
     let ext_so_far = ctx.heur.ext_line[ply as usize];
+    // Second node of a same-team pair: the previous seat in the order is on this mover's team.
+    let pair2 = ctx.opts.pair && ply > 0 && !in_check && {
+        let (pb, pc) = game.order.seats()[(phase as usize + 3) % 4];
+        crate::game::team_of(pb, pc) == game.team_to_move()
+            && (!ctx.opts.pair_quiet || ctx.heur.quiet_line[ply as usize])
+    };
+    let lmp_limit = if (depth as usize) < 4 {
+        let p = ctx.opts.pair_lmp[depth as usize];
+        if pair2 && p != 0 { p } else { ctx.opts.lmp_count[depth as usize] }
+    } else {
+        0
+    };
     // Static score for the low-depth pruning options (not in check, not at a PV node's root ply).
     let use_rfp = ctx.opts.rfp && depth <= ctx.opts.rfp_depth && !in_check && ply > 0;
     let use_fut = ctx.opts.futility && depth <= 2 && !in_check && ply > 0;
@@ -856,9 +901,8 @@ fn alphabeta(
         // Late-move pruning (optional): near the leaves, skip late quiet moves that do not give
         // check. Moves before the threshold have been searched, so `best` is already set.
         if ctx.opts.lmp
-            && (depth as usize) < ctx.opts.lmp_count.len()
-            && ctx.opts.lmp_count[depth as usize] != 0
-            && i >= ctx.opts.lmp_count[depth as usize] as usize
+            && lmp_limit != 0
+            && i >= lmp_limit as usize
             && quiet
             && !checks
             && !killer
@@ -886,6 +930,7 @@ fn alphabeta(
         }
         if (ply as usize + 1) < ctx.heur.ext_line.len() {
             ctx.heur.ext_line[ply as usize + 1] = ext_so_far + ext;
+            ctx.heur.quiet_line[ply as usize + 1] = is_quiet(m) && !checks;
         }
         let child_depth = depth - 1 + ext;
         // Late move reduction (optional): a late quiet move that does not give check is first
@@ -899,6 +944,9 @@ fn alphabeta(
                 }
                 if ctx.opts.history && ctx.heur.history[Heuristics::history_index(phase, m)] > LMR_GOOD_HISTORY {
                     r -= 1;
+                }
+                if pair2 {
+                    r += i32::from(ctx.opts.pair_lmr);
                 }
                 r.clamp(0, depth as i32 - 2) as u32
             } else {
