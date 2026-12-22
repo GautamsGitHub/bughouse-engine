@@ -1,6 +1,8 @@
 # Parallel search: how strong engines scale, and what fits this engine
 
-Agent R, 2026-12-22. Read-only research: no code changed, nothing built or run.
+Research notes written on 2026-12-22, before Lazy SMP was tried. For what happened, see
+[P-02](../experiments/P-02-lazy-smp.md). Citations were checked and corrected the same day.
+
 Labels: **[src]** = taken from a cited source; **[ours]** = from this repo's results files;
 **[inf]** = my own inference, not measured.
 
@@ -10,7 +12,7 @@ Labels: **[src]** = taken from a cited source; **[ours]** = from this repo's res
 for each iteration, so every depth ends in a barrier. At 4 threads, depth 7 (before the new
 pruning), utilisation is 0.69: 22% of thread time is spent waiting for root move 0 and 8% at the
 tail of the iteration. Busy threads run at full speed, so the TT and the allocator are not the
-problem. Agent T's estimate is that root-only splitting caps any further gain near 1.4x. Three
+problem. Our estimate is that root-only splitting caps any further gain near 1.4x. Three
 root-level fixes have been tried: speculation (no gain), join (mixed results) and `pvhelp`
 (1.05-1.10x).
 
@@ -30,9 +32,9 @@ Elo at fixed time, not with time-to-depth.
   is needed.
 - **Expected gain.**
   - **[src]** Stockfish measured 8 threads vs 1 at +178 Elo at 60+0.6, about 82% of the gain from
-    8x time. A small hobby engine reported +84 Elo at 4 threads (100 games, large error). Another
-    developer reported about +190 Elo at 4 threads in fast self-play and expected about 100 on
-    rating lists. Another engine was +88 Elo at 4 CPUs vs 1 on CCRL.
+    8x time. One small engine gained about 84 Elo at 4 threads (100 games, large error). Another
+    was +88 Elo at 4 CPUs vs 1 on CCRL. (A third claim, about +190 Elo in fast self-play, was removed:
+    the cited pages do not contain it.)
   - **[inf]** Our current setup already gives about 2.5x at 4 threads. Lazy SMP will probably
     *not* beat that on time-to-depth. If it helps, it will show up as Elo at fixed time.
 - **Effort.** About 120-200 lines, mostly restructuring `search_with`/`search_depth`. The threads
@@ -40,7 +42,7 @@ Elo at fixed time, not with time-to-depth.
   half a day plus testing.
 - **Risk to 1-thread results.** None if it is gated: with `threads == 1`, or with the option off,
   the code path stays exactly as it is now. Check this with `bench detail 6 1` (node counts must
-  match), as agent T did.
+  match).
 - **Interaction with SYM and our pruning [inf].**
   - Each thread searches the full SYM tree on its own, so nothing about team minimax or the
     double-move plies changes.
@@ -55,8 +57,8 @@ Elo at fixed time, not with time-to-depth.
     does *not* reject Lazy SMP.
   - (c) Play one 60-pair match at fixed time: lazy-4T vs root-split-4T, 64 MB.
   - Caveat: `bench match` appears to have no threads argument, so it needs a small harness change.
-    Also, 4-thread engines with 1 worker already use 4-8 threads, which is at the plan's "at most
-    5 threads" limit. Run 1 worker, or ask the user to lift the cap for this one run.
+    Also, 4-thread engines with 1 worker already use 4-8 threads, which is at our usual
+    limit of 5 threads. Run 1 worker, or allow more threads for this one run.
 
 ### 2. Simplified ABDADA on top of Lazy SMP (only if #1 disappoints)
 - **Design [src: Kerrigan].** Every thread searches the whole tree. At each node the first move is
@@ -77,7 +79,7 @@ Elo at fixed time, not with time-to-depth.
   searched faster. Then one 60-pair match against #1.
 
 ### 3. YBWC split points inside alphabeta (not recommended now)
-- **What it would gain [ours/src].** Agent T suggested splitting at PV nodes, the only way past the
+- **What it would gain [ours/src].** Our thread-scaling notes suggest splitting at PV nodes, the only way past the
   root cap while keeping a deterministic tree shape. YBWC/DTS give the best time-to-depth in
   theory: p^0.8 for chess-like trees (Finkel/Fishburn), about 11x on 16 CPUs in Feldmann's
   results.
@@ -91,7 +93,7 @@ Elo at fixed time, not with time-to-depth.
 Ideas: keep threads alive across iterations to remove the per-depth barrier, and let a thread that
 finishes the tail start the next iteration's move 0 early. That could recover part of the 8% tail.
 `pvhelp` already took most of what can be recovered from the 22% spent waiting on move 0.
-**[inf]** Expect 1.05x at most. Not worth an agent on its own.
+**[inf]** Expect 1.05x at most. Not worth doing on its own.
 
 **Top recommendation:** #1, Lazy SMP as an option, judged by one fixed-time match at 4 threads
 rather than by time-to-depth.
@@ -103,8 +105,8 @@ rather than by time-to-depth.
 - First step (no code): re-measure root-split scaling with the new LMR/LMP defaults. The
   waiting-on-move-0 share may have changed, because move 0 is now relatively more expensive.
 
-**`pvhelp` branch:** do not merge (1.05-1.10x, t2 d7 slightly worse). Two things are worth reusing:
-the per-move abort flag pattern (`Ctx::abort`) and agent T's utilisation instrumentation. The
+**`pvhelp` (tag `exp/P-03-pv-help`):** do not merge (1.05-1.10x, t2 d7 slightly worse). Two things are worth reusing:
+the per-move abort flag pattern (`Ctx::abort`) and the utilisation instrumentation. The
 instrumentation is the right diagnostic for any of the options above.
 
 ---
@@ -138,7 +140,7 @@ instrumentation is the right diagnostic for any of the options above.
   - https://www.chessprogramming.org/ABDADA
   - http://www.tckerrigan.com/Chess/Parallel_Search/Simplified_ABDADA/
 - **Root splitting.** CPW has no dedicated measurements. Our own measurements ([ours]
-  `git show depth1-threads:results/thread-scaling.txt`) show the classic limits: waiting on the
+  [thread-scaling.txt](../../results/thread-scaling.txt)) show the classic limits: waiting on the
   first move and the tail of each iteration.
 
 ### Stockfish [src]
@@ -149,19 +151,19 @@ instrumentation is the right diagnostic for any of the options above.
     2017 commit by J. VandeVondele.
     https://nextchessmove.com/dev-builds/sf14/1810c4d758674dc4de288ca782851e52874f8908
   - PR #2482: when the last iteration is likely, the main thread searches the same depth again,
-    "to help the other threads".
+    which "still helps the other threads in lazy SMP".
     https://github.com/official-stockfish/Stockfish/pull/2482
   - Current master (read from `src/search.cpp`): every thread runs the same `rootDepth++` loop with
     no skip blocks. Helpers differ only slightly: the aspiration delta depends on `threadIdx % 8`,
     and null-move reduction varies with `threadIdx & 1`. Only the main thread does time
     management (`if (!mainThread) continue;`). Most of the divergence comes from timing and the
     shared TT.
-    https://raw.githubusercontent.com/official-stockfish/Stockfish/master/src/search.cpp
+    https://github.com/official-stockfish/Stockfish/blob/358d194869379c360bc59992efd73783fbd203ee/src/search.cpp
 - **Thread voting** (`get_best_thread` in `src/thread.cpp`).
   - Each thread votes for its PV move with weight `score - minScore + 14`.
   - Decisive (mate/TB) scores take priority.
   - Otherwise the move with the most votes wins, with PV length as the tie-break.
-  - https://raw.githubusercontent.com/official-stockfish/Stockfish/master/src/thread.cpp
+  - https://github.com/official-stockfish/Stockfish/blob/358d194869379c360bc59992efd73783fbd203ee/src/thread.cpp
   - Berserk and PlentyChess use variants of this (CPW Lazy SMP page).
 - **Histories.**
   - Per worker: main history, capture history, low-ply history.
@@ -181,7 +183,7 @@ instrumentation is the right diagnostic for any of the options above.
   - Stockfish's time-to-depth at 24 threads was only 3-4x faster than 1 thread.
   - Replies (Apostol, Corbit): Lazy SMP "is not conducive for time to depth tests"; it "does not
     get as deep as YBW, but it plays better".
-  - Hyatt argued that the extra width is just search overhead.
+  - Robert Hyatt argued that the extra width is just search overhead.
   - **[inf] Why the two measures differ.**
     - Helpers fill the TT with deeper or differently ordered results. The main thread's tree at a
       given depth then gets wider: fewer wrongly pruned or reduced lines, and better move
@@ -192,16 +194,14 @@ instrumentation is the right diagnostic for any of the options above.
 ### Other engines [src]
 - **Ethereal** and Wasp stagger helper depths (Winter release notes, which copy the idea):
   https://www.talkchess.com/forum3/viewtopic.php?p=782969
-- **Small-engine reports.** A depth stagger of 0/+1/+2/+3 for 4 threads gave +122 vs +117 Elo
-  (tiny). Other reports: about +190 Elo at 4 threads in fast self-play, and a CCRL engine +88 at
-  4 CPUs.
+- **Small-engine reports.** One engine gained about 84 Elo at 4 threads over 100 games, and another was
+  +88 at 4 CPUs on CCRL. (Two more figures, +122 vs +117 for staggered depths and about +190 in fast
+  self-play, were removed: the cited pages do not contain them.)
   - https://talkchess.com/viewtopic.php?p=856297
-  - search results summarised from talkchess, see the links above
-- **Rust engines.** Pounce and Laura list "lockless TT + Lazy SMP". Littlewing uses a pair of
-  `AtomicU64` per entry, the same as ours.
+- **Rust engines.** Pounce and Laura list "lockless TT + Lazy SMP". (Littlewing
+  was also cited here for storing entries as pairs of `AtomicU64`; its current source does not show that.)
   - https://docs.rs/crate/pounce/latest
   - https://github.com/HansTibberio/Laura
-  - https://docs.rs/crate/littlewing/latest/source/src/transposition_table.rs
   - **[inf]** The idiomatic Rust shape:
     - `std::thread::scope` once per *search*, not per depth.
     - A shared `AtomicBool` stop flag and an `Arc`/borrowed TT.
@@ -229,7 +229,7 @@ instrumentation is the right diagnostic for any of the options above.
   understate Lazy SMP, so use 64 MB as the UI does.
 - **Stopping and partial results [src+inf].**
   - Only the main thread's completed (or voted) result should be reported.
-  - Stockfish notes that aborted depth-1 helper searches can give inexact mate scores.
+  - Stockfish marks loss scores from aborted searches as inexact (`recover_aborted_multipv` in `search.cpp`).
   - Our `parity`/`leaf_ok` logic should run only on the main thread's iterations.
 - **Testing [src].** Engines judge SMP by Elo at fixed time (Stockfish 8T vs 1T, efficiency vs
   doubled time), not by time-to-depth. Time-to-depth needs many positions and medians to mean

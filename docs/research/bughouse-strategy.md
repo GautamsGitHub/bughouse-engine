@@ -1,6 +1,8 @@
 # Bughouse strategy vs. this engine: biggest gaps
 
-Research notes from December 2026. No engine code was changed. Line numbers refer to `src/eval.rs` and `src/search.rs` as of that date.
+Research notes written on 2026-12-21, before any of these ideas were tried. Line numbers refer to
+`src/eval.rs` and `src/search.rs` at commit 7932a69. Expected gains are guesses, not measurements; for
+what happened, see [IDEAS.md](../IDEAS.md). Citations were checked and corrected on 2026-12-22.
 
 ## Summary: top recommendations, ranked by expected gain per effort
 
@@ -8,7 +10,7 @@ Research notes from December 2026. No engine code was changed. Line numbers refe
 |---|------|--------|---------------|------------|
 | 1 | **Compressed piece values** taken from tuned crazyhouse Stockfish: `values=100:300:300:415:590` | none (the option already exists) | +20 to +40 Elo | medium. The earlier test of 100:300:300:450:800 already scored +31 ± 35 |
 | 2 | **Safe-check term:** count the empty squares the enemy could drop a checking piece on (knight first), plus board-piece checks, in `king_danger` | ~40 lines in eval.rs | +30 to +60 Elo | medium. This is the central drop-specific king-safety term in both crazyhouse Stockfish forks; we have nothing like it |
-| 3 | **Checking drops at the first quiescence ply,** on top of `qevasion` (turn `qevasion` on first: it scored +70 over 51 games) | ~20 lines in search.rs | +20 to +50 Elo, plus mates found sooner | medium |
+| 3 | **Checking drops at the first quiescence ply,** on top of `qevasion` (turn `qevasion` on first: an early test scored +70 over 51 games, with no range or conditions recorded) | ~20 lines in search.rs | +20 to +50 Elo, plus mates found sooner | medium |
 | 4 | **Premium for pieces in the pocket** (110–120% of board value), the opposite of the old waiting discount | 1–3 lines | +0 to +25 Elo | low to medium |
 | 5 | **"Boxed king" (no flight squares) term,** with a safe drop check or a drop on an empty king-zone square | ~15 lines, next to #2 | +10 to +30 Elo | low to medium |
 
@@ -23,10 +25,10 @@ Suggested order: #1 is free, so test it now. Then do #2 and #5 together (one fun
 - Every drop-game source says the range is compressed. Pieces in hand are equally mobile, so weak pieces are worth relatively more. Rooks do little on the cramped bughouse board, and queens are exposed.
 - Tuned crazyhouse Stockfish (multi-variant Stockfish, SPSA-tuned) uses P 149, N 447, B 450, R 619, Q 878 (midgame). With the pawn at 100 that is **N 300, B 302, R 415, Q 589**.
 - Common bughouse folklore is P 1, N 2, B 2, R 2, Q 4. "Quantity beats quality": two pieces are slightly better than a queen.
-- Our measured hint: 100:300:300:450:800 scored +31 ± 35 alone (results/ablation-d3-standpat.txt). It was not adopted because it added nothing on top of pocket_wait=0 (+31 vs +35, the same noise band). The tuned crazyhouse rook and queen are lower still.
+- Our measured hint: 100:300:300:450:800 scored +31 ± 35 alone ([results](../../results/ablation-d3-standpat.txt)). It was not adopted because it added nothing on top of pocket_wait=0 (+31 vs +35, the same noise band). The tuned crazyhouse rook and queen are lower still.
 
 **Source(s).**
-- Multi-variant Stockfish piece values: https://raw.githubusercontent.com/ddugovic/Stockfish/master/src/types.h (`PawnValueMgHouse = 149`, etc.)
+- Multi-variant Stockfish piece values: https://github.com/ddugovic/Stockfish/blob/8a59ec9844987ca493106465de9029b6ec59b574/src/types.h (`PawnValueMgHouse = 149`, etc.)
 - https://www.chess.com/blog/Sorsi/weak-and-strong-pieces-in-bughouse (N/B/R = 2, Q = 4; quantity beats quality)
 - https://www.chess.com/blog/23Dragons/bughouse-tips-tricks-bughouse-part-ii (rooks weak, queen close to a bishop)
 - https://www.unix-ag.uni-kl.de/~chess/gicshelp/node170.html (old server help file: Q 10, N 7, R 4, B 2, P 1)
@@ -65,14 +67,14 @@ ablate openings/balanced1000.txt 60 3 6 300 \
 - In crazyhouse and bughouse the typical mating attack is a sequence of drop checks. Knight drop checks can't be blocked, and f7/f2-style knight drops fork the king and a rook.
 - Both crazyhouse Stockfish forks build their drop-game king safety around **safe checks**:
   - The empty squares from which a held piece would give check, and which the defender does not control, count as checks (`h & dropSafe` added to the knight, bishop, rook and queen check masks).
-  - Each counted safe check adds a large `SafeCheck` bonus to the danger: knight 803 / 1292, rook 1087 / 1878, bishop 639 / 974, queen 600 (single / multiple), in Stockfish's internal danger units.
-  - The crazyhouse coefficient on the attacker count is 463 versus 183 in chess. On top of that comes `KingDangerInHand = {79, 16, 200, 61, 138, 152}`: per enemy piece in hand, by type, plus a constant per piece.
+  - Each counted safe check adds a large `SafeCheck` bonus to the danger (single / multiple, in Stockfish's internal danger units). Multi-variant Stockfish: knight 805 / 1292, rook 1071 / 1886, bishop 650 / 984, queen 730 / 1128. Fairy-Stockfish: knight 803 / 1292, rook 1087 / 1878, bishop 639 / 974, queen 759 / 1132.
+  - In multi-variant Stockfish, the crazyhouse coefficient on weak squares around the king is 463 versus 183 in chess. On top of that comes `KingDangerInHand = {79, 16, 200, 61, 138, 152}`: per enemy piece in hand, by type, plus a constant per piece.
 - Fairy-Stockfish's evaluation has a bughouse-specific (`two_boards`) block: "virtual drops". A safe drop-check square for a piece the enemy does **not** hold yet still adds `600*500/(500+value)`, because the partner may deliver that piece.
 
 **Source(s).**
-- https://raw.githubusercontent.com/ddugovic/Stockfish/master/src/evaluate.cpp (KingDangerInHand; drop squares OR'd into the safe-check masks; crazyhouse KingDangerParams)
-- https://raw.githubusercontent.com/fairy-stockfish/Fairy-Stockfish/master/src/evaluate.cpp (`get_attacks` adds `drop_region & ~pieces` for held pieces; SafeCheck; VirtualCheck = 600 for two_boards)
-- https://www.unix-ag.uni-kl.de/~chess/gicshelp/node170.html ("Diagonal weaknesses are vulnerable to dropped pieces"; keep KB2 covered)
+- https://github.com/ddugovic/Stockfish/blob/8a59ec9844987ca493106465de9029b6ec59b574/src/evaluate.cpp (KingDangerInHand; drop squares OR'd into the safe-check masks; crazyhouse KingDangerParams)
+- https://github.com/fairy-stockfish/Fairy-Stockfish/blob/4779441312a5ddfbee5e340ce46a6b95d23cd421/src/evaluate.cpp (`get_attacks` adds `drop_region & ~pieces` for held pieces; SafeCheck; VirtualCheck = 600 for two_boards)
+- https://www.unix-ag.uni-kl.de/~chess/gicshelp/node170.html ("Diagonal weaknesses are prey to dropped pieces"; avoid weak squares next to the king, KB2 above all)
 
 **Proposed term.** A sketch, per king `k` of `color` on a board. Let `safe = !occ & !own.defends`. The definition of `own.defends` already excludes the king, which is the conservative choice.
 ```
@@ -119,15 +121,15 @@ checks = (p.knight>0)*cnt(n_sq)*W_N + (p.bishop>0 || p.queen>0)*cnt(b_sq)*W_B
 - `qevasion` (off; search.rs:774-794) searches every evasion when the side to move is in check. That is the only place where non-captures, including drops, appear past the horizon.
 - So a mating sequence of drop checks that starts at the leaf is invisible: the side with the pocket stands pat. The search also never sees that a quiet drop wins a piece by fork with check.
 - Chess Stockfish and the crazyhouse forks generate quiet checks at the first quiescence ply.
-- Drop-game authors in the TalkChess thread searched drops last and kept them out of quiescence in general. Filtering in drops *that give check* was named as the useful exception.
+- In the TalkChess thread, both H.G. Muller (Shokidoki, a shogi engine) and Daniel Shawul (Nebiyu) search drops last. Shawul also keeps them out of quiescence, though he calls them "very important especially when chasing the king to checkmate" and suggests filtering in good drops such as checks.
 
 **Source(s).**
-- https://talkchess.com/viewtopic.php?p=534072 ("Piece drops and horizon effect": drops searched last and kept out of quiescence; checking drops named as the useful exception)
+- https://talkchess.com/viewtopic.php?p=534072 ("Piece drops and horizon effect": drops searched last; one author keeps them out of quiescence)
 - https://talkchess.com/viewtopic.php?p=534068 (same thread)
-- https://raw.githubusercontent.com/ddugovic/Stockfish/master/src/evaluate.cpp (drop checks are treated as real checking moves in eval; its search uses Stockfish's standard quiet-check generation at the first quiescence ply)
+- https://github.com/ddugovic/Stockfish/blob/8a59ec9844987ca493106465de9029b6ec59b574/src/evaluate.cpp (drop checks are treated as real checking moves in eval; its search uses Stockfish's standard quiet-check generation at the first quiescence ply)
 
 **Proposed change.**
-1. Make `qevasion` the default, after one confirmation match. It already scored +70 over 51 games.
+1. Make `qevasion` the default, after one confirmation match. An early test scored +70 over 51 games, with no range or conditions recorded.
 2. New option `qchecks`. At `qply == 0`, and only if not in check, also search non-capture moves on the mover's board that give check (`child.boards[idx].is_check()`).
    - Drop checks: keep only drops of knight, queen and rook.
    - Board checks: allow all.
@@ -165,11 +167,11 @@ checks = (p.knight>0)*cnt(n_sq)*W_N + (p.bishop>0 || p.queen>0)*cnt(b_sq)*W_B
 **Source(s).**
 - https://www.unix-ag.uni-kl.de/~chess/gicshelp/node170.html ("A knight in the hand is worth two on the board"; keep pieces in reserve)
 - https://en.wikipedia.org/wiki/Bughouse_chess
-- https://raw.githubusercontent.com/fairy-stockfish/Fairy-Stockfish/master/src/evaluate.cpp (DropMobility)
+- https://github.com/fairy-stockfish/Fairy-Stockfish/blob/4779441312a5ddfbee5e340ce46a6b95d23cd421/src/evaluate.cpp (DropMobility)
 
 **Expected effect.**
 - 0 to +25 Elo.
-- Cause: it should stop the engine from dropping pieces aimlessly. The TalkChess thread describes engines that waste tempo with pointless drops, which also pushes threats past the horizon.
+- Cause: it should stop the engine from dropping pieces aimlessly. The TalkChess thread describes weaker shogi engines that waste tempo with pointless drops, which also pushes threats past the horizon.
 - Confidence: low to medium, since part of this effect may already come from #2.
 
 **Affected files.** eval.rs `side_terms` material block (eval.rs:250-264). A new percent `pocket_bonus` (e.g. 110) and `pocket_pawn` at 0 so pawns count at 100%.
@@ -187,7 +189,7 @@ checks = (p.knight>0)*cnt(n_sq)*W_N + (p.bishop>0 || p.queen>0)*cnt(b_sq)*W_B
 - The old server guide says castling is "generally bad" for the same reason: it takes away the king's escape squares.
 
 **Source(s).**
-- https://raw.githubusercontent.com/fairy-stockfish/Fairy-Stockfish/master/src/evaluate.cpp (virtual drop loop: no safe flight squares → kingDanger += 2000)
+- https://github.com/fairy-stockfish/Fairy-Stockfish/blob/4779441312a5ddfbee5e340ce46a6b95d23cd421/src/evaluate.cpp (virtual drop loop: no safe flight squares → kingDanger += 2000)
 - https://www.unix-ag.uni-kl.de/~chess/gicshelp/node170.html
 
 **Proposed term.** In `king_danger`:
@@ -223,7 +225,7 @@ if flights == 0 and (safe drop check exists for a held piece, from #2):
 
 ## Considered but not recommended
 
-- **Null-move pruning.** Already rejected in the search.rs header, correctly. Passing is not free here, and drop-game authors report that drops score *below* a null move, which breaks the null-move assumption.
+- **Null-move pruning.** Already rejected in the search.rs header, correctly. Passing is not free here, and H.G. Muller reports that useless drops score *below* a null move, which breaks the null-move assumption.
 - **Path-dependent penalties for pointless drops** (the TalkChess proposal). They conflict with the TT, and #4 handles the same effect statically.
 - **Drop move ordering changes.** Drops already sort after board quiet moves on history ties (search.rs:549-551), which is what Nebiyu and Shokidoki do. Little to gain.
 - **Extended king zone / king_danger 200%.** Already tested (+24 ± 40, not significant). #2 targets the specific missing squares instead.
