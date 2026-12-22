@@ -154,3 +154,19 @@ fn selectivity_options_still_solve_all() {
         }
     }
 }
+
+#[test]
+/// Reverse futility (`rfp`) is left out: it misses rook-drop-attack-black under SKEW.
+fn pruning_round2_options_still_solve_all() {
+    for opts in [
+        "futility",
+        "futility,fut1=400,fut2=800",
+        "futility,fut1=400,fut2=800,lmrdiv=200",
+    ] {
+        for order in ORDERS {
+            for c in CASES {
+                assert!(solves(c, order, opts), "{opts} {order:?} {}", c.name);
+            }
+        }
+    }
+}

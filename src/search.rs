@@ -19,6 +19,9 @@
 //! partner board keeps moving and pockets fill up), and quiet moves can change material through
 //! drops and handovers. Selectivity comes from graded LMR and late-move pruning of quiet
 //! non-checking moves at depth 1-2 (`lmr_grade`, `lmp`).
+//! Futility and reverse futility exist as options (`futility`, `rfp`), off by default: reverse
+//! futility misses drop tactics, and futility with margins generous enough to keep the tactics
+//! saves too little (results/prune-round2.txt).
 
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -42,8 +45,8 @@ const LMR_BASE: f64 = 0.75;
 const LMR_DIV: f64 = 2.25;
 /// `lmr_grade`: history above this counts as good (one ply less reduction).
 const LMR_GOOD_HISTORY: i32 = 2000;
-/// `lmp`: quiet moves from this index on are pruned, by depth (1 and 2).
-const LMP_COUNT: [usize; 3] = [usize::MAX, 10, 22];
+/// `lmp`: quiet moves from this index on are pruned, by depth (1 and 2; 0 = off at depth 3).
+const LMP_COUNT: [u16; 4] = [u16::MAX, 10, 22, 0];
 /// `check_ext`: most plies of check extension on one line.
 const MAX_CHECK_EXT: u32 = 4;
 
@@ -124,6 +127,22 @@ pub struct Options {
     /// Stand-pat quiescence: probe the TT for cutoffs and a first capture, and store results at
     /// depth 0, at nodes past the first quiescence ply with no reply pending.
     pub qtt: bool,
+    /// `lmp` thresholds by depth (index 1-3; 0 means no pruning at that depth). Words lmp1=N,
+    /// lmp2=N, lmp3=N.
+    pub lmp_count: [u16; 4],
+    /// `lmr_grade` divisor (LMR_DIV by default), in hundredths: word lmrdiv=N.
+    pub lmr_div: u16,
+    /// Futility pruning at depth 1-2, not in check: skip quiet moves that do not give check when
+    /// the static score plus a margin (`fut_margin`, by depth) cannot reach the bound of the
+    /// side to move's team.
+    pub futility: bool,
+    /// Futility margins by depth (index 1 and 2): words fut1=N, fut2=N.
+    pub fut_margin: [i32; 3],
+    /// Reverse futility (static-eval cutoff) at depth 1..=`rfp_depth`, not in check: return the
+    /// static score when it beats the bound by `rfp_margin` per ply of depth.
+    pub rfp: bool,
+    pub rfp_depth: u32,
+    pub rfp_margin: i32,
 }
 
 /// How quiescence treats the side to move's option of not capturing.
@@ -163,6 +182,13 @@ impl Default for Options {
             check_ext: false,
             see: false,
             qtt: false,
+            lmp_count: LMP_COUNT,
+            lmr_div: (LMR_DIV * 100.0) as u16,
+            futility: false,
+            fut_margin: [0, 250, 500],
+            rfp: false,
+            rfp_depth: 2,
+            rfp_margin: 300,
         }
     }
 }
@@ -193,13 +219,16 @@ impl Options {
             check_ext: false,
             see: Options::default().see,
             qtt: false,
+            futility: false,
+            rfp: false,
+            ..Options::default()
         }
     }
 
     /// Defaults without anything that changes the fixed-depth minimax value (reductions,
     /// pruning, extensions): what the exactness tests compare with `plain`.
     pub fn exact() -> Self {
-        Options { lmr: false, lmr_grade: false, lmp: false, check_ext: false, see: false, qtt: false, ..Options::default() }
+        Options { lmr: false, lmr_grade: false, lmp: false, check_ext: false, see: false, qtt: false, futility: false, rfp: false, ..Options::default() }
     }
 
     /// Parse a comma-separated list such as "notr,nopvs" or "plain" on top of the defaults.
@@ -253,7 +282,25 @@ impl Options {
                 "nosee" => o.see = false,
                 "qtt" => o.qtt = true,
                 "noqtt" => o.qtt = false,
-                other => return Err(format!("unknown search option {other}")),
+                "futility" => o.futility = true,
+                "nofutility" => o.futility = false,
+                "rfp" => o.rfp = true,
+                "norfp" => o.rfp = false,
+                other => {
+                    let (key, val) = other.split_once('=').ok_or_else(|| format!("unknown search option {other}"))?;
+                    let n: i64 = val.parse().map_err(|_| format!("bad number in {other}"))?;
+                    match key {
+                        "lmp1" => o.lmp_count[1] = n as u16,
+                        "lmp2" => o.lmp_count[2] = n as u16,
+                        "lmp3" => o.lmp_count[3] = n as u16,
+                        "lmrdiv" => o.lmr_div = n as u16,
+                        "fut1" => o.fut_margin[1] = n as i32,
+                        "fut2" => o.fut_margin[2] = n as i32,
+                        "rfpdepth" => o.rfp_depth = n as u32,
+                        "rfpmargin" => o.rfp_margin = n as i32,
+                        _ => return Err(format!("unknown search option {other}")),
+                    }
+                }
             }
         }
         Ok(o)
@@ -674,8 +721,8 @@ fn gives_check(pos: &Crazyhouse, m: &Move) -> bool {
 }
 
 /// `lmr_grade`: plies of reduction for a late quiet move (before killer/history adjustments).
-fn graded_reduction(depth: u32, index: usize) -> i32 {
-    (LMR_BASE + (depth as f64).ln() * (index as f64).ln() / LMR_DIV) as i32
+fn graded_reduction(depth: u32, index: usize, div: f64) -> i32 {
+    (LMR_BASE + (depth as f64).ln() * (index as f64).ln() / div) as i32
 }
 
 /// Plies from `child` until the seat `(board, colour)` is to move (0 if it is).
@@ -780,6 +827,27 @@ fn alphabeta(
     let killers = if ctx.opts.killers { ctx.heur.killers[ply as usize] } else { [0, 0] };
     let in_check = pos.is_check();
     let ext_so_far = ctx.heur.ext_line[ply as usize];
+    // Static score for the low-depth pruning options (not in check, not at a PV node's root ply).
+    let use_rfp = ctx.opts.rfp && depth <= ctx.opts.rfp_depth && !in_check && ply > 0;
+    let use_fut = ctx.opts.futility && depth <= 2 && !in_check && ply > 0;
+    let static_score = if use_rfp || use_fut { ctx.static_eval(game) } else { 0 };
+    // Reverse futility (optional): the side to move's team is assumed to hold the static score,
+    // so a score far beyond its bound cuts off without searching.
+    if use_rfp && static_score.abs() < MATE / 2 {
+        let margin = ctx.opts.rfp_margin * depth as i32;
+        if maximise && static_score - margin >= beta {
+            return Ok(static_score - margin);
+        }
+        if !maximise && static_score + margin <= alpha {
+            return Ok(static_score + margin);
+        }
+    }
+    // Futility (optional): quiet non-checking moves cannot bring the static score to the bound.
+    let futile = use_fut && static_score.abs() < MATE / 2 && {
+        let margin = ctx.opts.fut_margin[depth as usize];
+        if maximise { static_score + margin <= alpha } else { static_score - margin >= beta }
+    };
+    let futile_score = if maximise { static_score + ctx.opts.fut_margin[depth.min(2) as usize] } else { static_score - ctx.opts.fut_margin[depth.min(2) as usize] };
     for (i, m) in moves.iter().enumerate() {
         let code = encode_move(m);
         let quiet = is_quiet(m) && code != tt_move;
@@ -788,13 +856,21 @@ fn alphabeta(
         // Late-move pruning (optional): near the leaves, skip late quiet moves that do not give
         // check. Moves before the threshold have been searched, so `best` is already set.
         if ctx.opts.lmp
-            && (depth as usize) < LMP_COUNT.len()
-            && i >= LMP_COUNT[depth as usize]
+            && (depth as usize) < ctx.opts.lmp_count.len()
+            && ctx.opts.lmp_count[depth as usize] != 0
+            && i >= ctx.opts.lmp_count[depth as usize] as usize
             && quiet
             && !checks
             && !killer
             && !in_check
         {
+            continue;
+        }
+        // Futility: fold the optimistic bound into `best` so a fail-low stays a valid bound.
+        if futile && quiet && !checks && !killer && i > 0 {
+            if if maximise { futile_score > best } else { futile_score < best } {
+                best = futile_score;
+            }
             continue;
         }
         let child = game.push(*m);
@@ -817,7 +893,7 @@ fn alphabeta(
         // bound. Flat: one ply. Graded (`lmr_grade`): more for later moves at greater depth.
         let reduction = if ctx.opts.lmr && depth >= 3 && i >= LMR_MIN_INDEX && quiet && !checks {
             if ctx.opts.lmr_grade {
-                let mut r = graded_reduction(depth, i);
+                let mut r = graded_reduction(depth, i, f64::from(ctx.opts.lmr_div) / 100.0);
                 if killer {
                     r -= 1;
                 }
