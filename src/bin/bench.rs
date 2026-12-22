@@ -8,6 +8,9 @@
 //!                                                  play two search option sets against each other
 //! BUGHOUSE_ORDER (skew, sym, mix) sets the seat order of loaded positions (default: the engine's).
 //! BENCH_OPTS (search, detail) sets search options, e.g. "qsp" or "plain,nott"; see Options::parse.
+//! BENCH_HASH_MB (search, detail, match) sets the TT size per engine (default DEFAULT_HASH_MB, 16).
+//! BENCH_THREADS (match only) sets the search threads per engine (default 1). Each worker plays
+//! one game at a time and only the side to move searches, so a match uses about workers x threads.
 use std::io::{self, BufRead, Write};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
@@ -43,6 +46,16 @@ fn load(path: &str) -> Vec<Game> {
         .collect()
 }
 
+/// TT size from BENCH_HASH_MB (default DEFAULT_HASH_MB).
+fn hash_mb() -> usize {
+    std::env::var("BENCH_HASH_MB").map(|v| v.parse().expect("BENCH_HASH_MB")).unwrap_or(DEFAULT_HASH_MB)
+}
+
+/// Threads per engine in `bench match`, from BENCH_THREADS (default 1).
+fn match_threads() -> usize {
+    std::env::var("BENCH_THREADS").map(|v| v.parse().expect("BENCH_THREADS")).unwrap_or(1)
+}
+
 /// Search options from the BENCH_OPTS environment variable, e.g. "plain" or "nott,nopvs".
 fn opts() -> Options {
     Options::parse(&std::env::var("BENCH_OPTS").unwrap_or_default()).expect("BENCH_OPTS")
@@ -57,7 +70,8 @@ fn play_options_game(
     max_plies: usize,
 ) -> (i32, usize) {
     let mut game = opening.clone();
-    let tts = [TranspositionTable::new(DEFAULT_HASH_MB), TranspositionTable::new(DEFAULT_HASH_MB)];
+    let tts = [TranspositionTable::new(hash_mb()), TranspositionTable::new(hash_mb())];
+    let threads = match_threads();
     for plies in 0..max_plies {
         if let Some(result) = game.result {
             return (result.signum(), plies);
@@ -65,7 +79,7 @@ fn play_options_game(
         let side = usize::from(game.team_to_move() == 2);
         let stop = AtomicBool::new(false);
         let control = Control { stop: &stop, deadline: Some(Instant::now() + movetime), eval: &evaluate };
-        let res = search_with(&game, 64, 1, &control, opts[side], &tts[side], |_| {});
+        let res = search_with(&game, 64, threads, &control, opts[side], &tts[side], |_| {});
         match res.best {
             Some(m) => game = game.push(m),
             None => return (0, plies),
@@ -248,7 +262,7 @@ fn main() {
             let mut nodes = 0u64;
             let start = Instant::now();
             for g in &games {
-                let tt = TranspositionTable::new(DEFAULT_HASH_MB);
+                let tt = TranspositionTable::new(hash_mb());
                 let res = search_with(g, depth, threads, &control, opts(), &tt, |_| {});
                 nodes += res.nodes;
             }
@@ -271,7 +285,7 @@ fn main() {
             let start = Instant::now();
             for (i, g) in games.iter().enumerate() {
                 let t = Instant::now();
-                let tt = TranspositionTable::new(DEFAULT_HASH_MB);
+                let tt = TranspositionTable::new(hash_mb());
                 let res = search_with(g, depth, threads, &control, opts(), &tt, |_| {});
                 nodes += res.nodes;
                 let mv = res
