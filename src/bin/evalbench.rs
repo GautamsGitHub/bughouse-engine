@@ -14,7 +14,7 @@ mod positions;
 use std::hint::black_box;
 use std::time::Instant;
 
-use bughouse_uci::eval::{evaluate_with, Weights};
+use bughouse_uci::eval::{evaluate, evaluate_with, Weights};
 use bughouse_uci::game::Game;
 
 fn time(name: &str, games: &[Game], rounds: usize, f: &dyn Fn(&Game) -> i32) -> f64 {
@@ -62,6 +62,9 @@ fn main() {
     let old = time("reference", &games, rounds, &|g| eval_reference::reference_evaluate_with(g, &d));
     println!("speed-up {:.2}x", old / new);
     time("default", &games, rounds, &|g| evaluate_with(g, &Weights::DEFAULT));
+    // The per-board cache: these positions come from playouts, so neighbours share boards less
+    // often than a search's parent and child do.
+    time("cached", &games, rounds, &|g| evaluate(g));
     let bx = Weights { boxed_king: 100, ..Weights::DEFAULT };
     time("+boxed_king", &games, rounds, &|g| evaluate_with(g, &bx));
 }

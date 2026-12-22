@@ -1,0 +1,51 @@
+Wave 3, agent E: faster static evaluation, identical output (branch wave3-evalspeed, 2026-12-22)
+===========================================================================================
+
+Profile (no perf on this machine; measured by counting instead)
+- evalbench: evaluate_with(DEFAULT) ~620 ns/call, two board_terms calls of ~290 ns each.
+- Every board_terms result depends only on that board (pieces and that board's pockets) and the
+  waiting percentages, which are always 100 with Weights::DEFAULT (pocket_wait 0).
+- A move on one board leaves the other board unchanged (except its pockets on a capture).
+  Measured per-board cache hit rate in search (positions10 d7, 1 thread, 4.33M board probes):
+    1<<10 entries 79.1%, 1<<13 85.6%, 1<<16 87.6%, 1<<18 87.9%.
+  Hits are above 50% because siblings, iterative deepening re-searches and transpositions also
+  repeat the changed board. Chosen: 1<<13 entries x 32 bytes = 256 KB per thread.
+- With 85% hits the remaining eval cost in search is ~0.2 s of ~2.1 s at d7, so micro-optimising
+  board_terms was not pursued further.
+
+What changed
+- src/eval.rs: evaluate() (the function search uses via Control.eval in uci/bench/ui/match) now
+  goes through a thread_local direct-mapped cache of board_terms keyed by the board's Zobrist
+  hash. On a miss it computes board_terms with the constant DEFAULT weights (so the percent
+  scalings fold at compile time). evaluate_with (any weights) is unchanged and uncached; the
+  evaluation is split into evaluate_from(game, w, terms) so both paths share the same tapering
+  code. Falls back to uncached if DEFAULT.pocket_wait ever becomes non-zero. New
+  evaluate_uncached() = evaluate_with(DEFAULT).
+- src/game.rs: new accessor Game::board_hash(idx) (no field or constructor change).
+- No search.rs change: the cache is per thread inside eval.rs, so Lazy SMP threads each have one.
+- tests/eval_identical.rs: new test cached_eval_matches_uncached (1500 playout positions and all
+  their children, two passes, evaluate == evaluate_with(DEFAULT)).
+- src/bin/evalbench.rs: extra "cached" line.
+- Correctness caveat: like the TT, it trusts 64-bit Zobrist keys (a collision would return the
+  other board's terms; probability ~2^-64 per probe). Hash covers pieces, promoted, pockets,
+  castling, ep, turn, which is a superset of what board_terms reads.
+
+ns/eval (evalbench 20000 5, best of 3, machine shared with agent S2)
+  master default (evaluate_with)          617 ns
+  branch default (evaluate_with)          575 ns   (same code; layout/noise)
+  branch cached  (evaluate, playout seq)  255 ns   (partly hits between playout neighbours,
+                                                    partly constant-folded weights)
+  in search: ~85% of board evaluations are cache hits.
+
+bench detail bench/positions10.txt, 1 thread, master and branch alternated, best of 3
+              master    branch    speed-up
+  d6          0.949 s   0.704 s   1.35x
+  d7          2.777 s   2.071 s   1.34x
+  (4 threads d6: 0.511 s, 1,511,008 nodes - multi-thread node counts are nondeterministic)
+
+Identity proof
+- bench detail positions10 d6 and d7 (1 thread): per-position best move, score, nodes, seldepth,
+  qnodes identical to master; totals 1,468,874 and 4,332,115 nodes.
+- bench detail tests/data/eval_positions.txt 5 1 (60 positions): identical to master.
+- cargo test --release: all pass (incl. eval_identical: fast_eval_matches_reference and the new
+  cached_eval_matches_uncached).

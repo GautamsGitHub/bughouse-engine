@@ -340,6 +340,12 @@ impl Game {
         self.board_hash[0] ^ self.board_hash[1] ^ zobrist::KEYS[zobrist::PHASE + self.phase as usize]
     }
 
+    /// Zobrist hash of board `idx` alone (pieces, promoted flags, pockets, turn, castling, ep).
+    #[inline(always)]
+    pub fn board_hash(&self, idx: usize) -> u64 {
+        self.board_hash[idx]
+    }
+
     /// Hash recomputed from scratch, for checking the cached value.
     pub fn hash_from_scratch(&self) -> u64 {
         hash_board(&self.boards[0], 0)

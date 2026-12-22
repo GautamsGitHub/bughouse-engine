@@ -522,6 +522,13 @@ unsafe fn evaluate_popcnt(game: &Game, w: &Weights) -> i32 {
 
 #[inline(always)]
 fn evaluate_impl(game: &Game, w: &Weights) -> i32 {
+    evaluate_from(game, w, |idx, wait_white, wait_black| board_terms(&game.boards[idx], wait_white, wait_black, w))
+}
+
+/// The evaluation, with the per-board terms supplied by `terms(board index, white wait, black
+/// wait)`, which must return exactly `board_terms` for that board.
+#[inline(always)]
+fn evaluate_from(game: &Game, w: &Weights, mut terms: impl FnMut(usize, i32, i32) -> [(Score, i32); 2]) -> i32 {
     let [a, b] = &game.boards;
     let phase_now = game.phase as i32;
     // Plies until a seat moves next, from its index in the game's order.
@@ -533,8 +540,8 @@ fn evaluate_impl(game: &Game, w: &Weights) -> i32 {
         100 - scale(100 - pct, w.pocket_wait)
     };
 
-    let [(aw, paw), (ab, pab)] = board_terms(a, wait(0, Color::White), wait(0, Color::Black), w);
-    let [(bw, pbw), (bb, pbb)] = board_terms(b, wait(1, Color::White), wait(1, Color::Black), w);
+    let [(aw, paw), (ab, pab)] = terms(0, wait(0, Color::White), wait(0, Color::Black));
+    let [(bw, pbw), (bb, pbb)] = terms(1, wait(1, Color::White), wait(1, Color::Black));
 
     if w.phase_board == 0 {
         let mg = aw.0 + bb.0 - ab.0 - bw.0;
@@ -560,8 +567,72 @@ fn pocket_phase(board: &Crazyhouse) -> i32 {
     })
 }
 
-/// The design evaluation.
+/// One slot of the per-board cache: the board's Zobrist hash and its `board_terms`.
+#[derive(Clone, Copy, Default)]
+struct BoardEntry {
+    key: u64,
+    terms: [(Score, i32); 2],
+}
+
+/// Entries in each thread's per-board cache (a power of two).
+const BOARD_CACHE_SIZE: usize = 1 << 13;
+
+thread_local! {
+    /// Per-thread cache of `board_terms` under `Weights::DEFAULT`, keyed by the board's Zobrist
+    /// hash. A move on one board leaves the other board (pieces and pockets) unchanged unless it
+    /// captures, so about half of the board evaluations in a search repeat the parent's.
+    static BOARD_CACHE: std::cell::RefCell<Vec<BoardEntry>> =
+        std::cell::RefCell::new(vec![BoardEntry::default(); BOARD_CACHE_SIZE]);
+}
+
+/// `board_terms` under the default weights for board `idx` of `game`, through the cache.
+/// Board terms depend only on that board (pieces and its pockets) and the waiting percentages,
+/// which are always 100 when `pocket_wait` is 0; the hash covers pieces and pockets.
+#[inline(always)]
+fn cached_board_terms(cache: &mut [BoardEntry], game: &Game, idx: usize, wait_white: i32, wait_black: i32) -> [(Score, i32); 2] {
+    let key = game.board_hash(idx);
+    let slot = &mut cache[(key as usize) & (BOARD_CACHE_SIZE - 1)];
+    if slot.key == key {
+        return slot.terms;
+    }
+    let terms = board_terms(&game.boards[idx], wait_white, wait_black, &Weights::DEFAULT);
+    *slot = BoardEntry { key, terms };
+    terms
+}
+
+#[inline(always)]
+fn evaluate_default_cached(game: &Game) -> i32 {
+    BOARD_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        evaluate_from(game, &Weights::DEFAULT, |idx, ww, wb| cached_board_terms(&mut cache, game, idx, ww, wb))
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "popcnt")]
+unsafe fn evaluate_default_cached_popcnt(game: &Game) -> i32 {
+    evaluate_default_cached(game)
+}
+
+/// The design evaluation. Same value as `evaluate_with(game, &Weights::DEFAULT)`, using a
+/// per-thread cache of per-board terms.
 pub fn evaluate(game: &Game) -> i32 {
+    // The cache assumes every waiting percentage is 100, which holds with no waiting discount.
+    if Weights::DEFAULT.pocket_wait != 0 {
+        return evaluate_with(game, &Weights::DEFAULT);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("popcnt") {
+            // SAFETY: the CPU supports POPCNT, checked just above.
+            return unsafe { evaluate_default_cached_popcnt(game) };
+        }
+    }
+    evaluate_default_cached(game)
+}
+
+/// The design evaluation without the cache.
+pub fn evaluate_uncached(game: &Game) -> i32 {
     evaluate_with(game, &Weights::DEFAULT)
 }
 
