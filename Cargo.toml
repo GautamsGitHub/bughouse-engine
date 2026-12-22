@@ -10,7 +10,8 @@ shakmaty = { version = "0.30.3", features = ["variant"] }
 lto = "fat"
 codegen-units = 1
 
-# Local copy of shakmaty 0.30.3 with one added method, Crazyhouse::pockets_mut, so captures can
-# move a piece between pockets without a to_setup/from_setup round trip. See vendor/shakmaty.
+# Local copy of shakmaty 0.30.3 with small patches: Crazyhouse::pockets_mut (captures move a piece
+# between pockets without a to_setup/from_setup round trip), Crazyhouse::board_moves (board moves
+# without drops) and a capture-only capture_moves for Chess/Crazyhouse. See vendor/shakmaty.
 [patch.crates-io]
 shakmaty = { path = "vendor/shakmaty" }

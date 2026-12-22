@@ -1,0 +1,47 @@
+Depth wave 2, agent Q: leaner quiescence (branch depth2-qsearch, 2026-12-22)
+============================================================================
+
+Identical-result speedups (always on; best move, score, nodes and qnodes per position identical
+to master on positions10 at d6 and d7):
+- Captures generated directly: vendored shakmaty gets a capture-only Chess::capture_moves (same
+  order as filtering legal_moves) and Crazyhouse::capture_moves delegates to it. Quiescence used to
+  generate every legal move, drops included, at each node and filter out the captures.
+- quiet_checks candidates generated directly: board moves (new Crazyhouse::board_moves, no drops)
+  filtered by the cheap gives_check, plus drops only onto squares that attack the enemy king, in
+  legal_moves order. Before: all legal moves, each board move played on a cloned board.
+- sort_moves_by_key: sort_by_cached_key without the heap allocation for lists of <= 64 moves
+  (order, order_captures, order_full). Same order.
+Both generators are checked against the old ones by debug_assert; debug bench positions10 d4 and
+positions40 d3 ran without a mismatch.
+
+New options (default off, also off in Options::exact()):
+  see/nosee   skip captures with negative full static exchange evaluation (board-local swap-off,
+              pins ignored) in stand-pat quiescence when not in check.
+  qtt/noqtt   TT probe (cutoffs + first capture) and store (depth 0) in quiescence, only past the
+              first quiescence ply with no reply pending, and not in qpass mode.
+
+Nodes and time, bench detail positions10 1 thread (times: best/typical of 2-3 runs, machine idle;
+master = rust/target/release/bench at fb39d94-equivalent search, same node counts)
+                      d6 nodes   time    d7 nodes   time    d7 qnode share
+master                1,468,874  1.21s   4,332,115  3.34s   55.7% (d6 64.2%)
+this branch default   1,468,874  0.95s   4,332,115  2.75s   55.7%   (1.27x d6, 1.21x d7)
++see                  1,256,079  0.85s   3,974,967  2.62s   51.7%
++qtt                  1,442,461  0.97s   4,274,830  2.76s   54.9%
++see,qtt              1,235,063  0.88s   3,928,682  2.67s
++qsee (old, crude)    1,264,488  0.88s   3,925,037  2.88s*  51.3%   (*noisier run)
+
+Where the time goes (d7, default): ~2.16M static evals x ~620 ns (evalbench) = ~1.3 s, i.e. eval is
+now about half the search time. The remaining quiescence overhead is push() and the stand-pat logic.
+
+Tactics, tests/deep_tactics.rs survey (first depth solved, nodes, time):
+case                default             see                 qtt                 qsee
+smothered-3 (M3)    d9 2.87M 1.41s      d9 3.55M 1.79s      d9 2.85M 1.39s      d12 42.4M 25.3s
+backrank-interpose  d9 1.10M 0.48s      d9 0.61M 0.27s      d9 1.10M 0.48s      d9 1.25M 0.57s
+open-king-drops     d4 33k              d4 32k              d4 33k              d4 31k
+knight-fork-deep    d4 10k              d4 10k              d4 10k              d4 10k
+pawn-shield-break   d4 35k              d4 32k              d4 35k              d4 30k
+(default: same depths and node counts as wave 1's lmrgrade,lmp column; 1.65 s -> 1.41 s on smothered-3.)
+tests/qchecks.rs passes (all 7 positions); cargo test --release passes.
+
+Verdict: no default switch. see and qtt each save <10% time at d7 (well under the 1.4x bar), so no
+match was played. qsee stays off: it needs d12 for smothered-3.
