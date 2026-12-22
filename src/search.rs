@@ -143,6 +143,16 @@ pub struct Options {
     pub rfp: bool,
     pub rfp_depth: u32,
     pub rfp_margin: i32,
+    /// Countermove heuristic: per seat, the quiet move that last refuted a given previous move
+    /// (piece kind and target square) sorts right after the killers. 0 off; 1 keyed by the
+    /// immediately preceding ply (often on the other board under SYM); 2 keyed by the last move
+    /// on the mover's own board (within the last 3 plies). Words cm, cmboard, nocm.
+    pub countermove: u8,
+    /// Main-search capture ordering: captures of a cheaper piece whose static exchange (`see`)
+    /// loses material sort below the killers (1, word seeorder) or after every quiet move
+    /// (2, word seelast); 3 (seeequal) also moves even exchanges (SEE 0) below the killers.
+    /// 0 (noseeorder): MVV-LVA for all captures.
+    pub see_order: u8,
 }
 
 /// How quiescence treats the side to move's option of not capturing.
@@ -189,6 +199,8 @@ impl Default for Options {
             rfp: false,
             rfp_depth: 2,
             rfp_margin: 300,
+            countermove: 0,
+            see_order: 0,
         }
     }
 }
@@ -284,6 +296,13 @@ impl Options {
                 "noqtt" => o.qtt = false,
                 "futility" => o.futility = true,
                 "nofutility" => o.futility = false,
+                "cm" => o.countermove = 1,
+                "cmboard" => o.countermove = 2,
+                "nocm" => o.countermove = 0,
+                "seeorder" => o.see_order = 1,
+                "seelast" => o.see_order = 2,
+                "seeequal" => o.see_order = 3,
+                "noseeorder" => o.see_order = 0,
                 "rfp" => o.rfp = true,
                 "norfp" => o.rfp = false,
                 other => {
@@ -476,6 +495,44 @@ fn score_from_tt(score: i32, ply: i32) -> i32 {
 // Per-thread heuristics
 
 const HISTORY_MAX: i32 = 1 << 14;
+
+/// Move-ordering instrumentation, compiled in only when BUGHOUSE_ORDER_STATS is set at build time.
+const ORDER_STATS: bool = option_env!("BUGHOUSE_ORDER_STATS").is_some();
+static STATS: [AtomicU64; 80] = [const { AtomicU64::new(0) }; 80];
+fn stat(i: usize, n: u64) {
+    if ORDER_STATS {
+        STATS[i].fetch_add(n, Ordering::Relaxed);
+    }
+}
+/// Print the ordering counters (cumulative over the process).
+pub fn order_stats_report() {
+    if !ORDER_STATS {
+        return;
+    }
+    let g = |i: usize| STATS[i].load(Ordering::Relaxed);
+    let cut = g(1).max(1) as f64;
+    for d in 1..=6usize {
+        let b = 24 + d * 6;
+        if b + 5 >= 80 { break; }
+        eprintln!(
+            "  depth {d}{}: nodes {} cut {:.1}% cut-at-0 {:.1}% avg cut idx {:.2} wasted nodes before cutoff move {:.1}% of cut-node subtrees ({} nodes)",
+            if d == 6 { "+" } else { "" },
+            g(b), 100.0 * g(b + 1) as f64 / g(b).max(1) as f64, 100.0 * g(b + 2) as f64 / g(b + 1).max(1) as f64,
+            g(b + 5) as f64 / g(b + 1).max(1) as f64, 100.0 * g(b + 3) as f64 / g(b + 4).max(1) as f64, g(b + 3)
+        );
+    }
+    eprintln!("  depth-2 late cutoffs: move kind tt {} capt {} killer {} qcheck {} quiet {} drop {}; first move was tt {} capt {} quiet {}",
+        g(70), g(71), g(72), g(73), g(74), g(75), g(76), g(77), g(78));
+    eprintln!(
+        "order-stats: nodes {} cutoffs {} ({:.1}%) avg moves {:.1} avg cut index {:.2} | idx0 {:.1}% idx1 {:.1}% 2-3 {:.1}% 4-9 {:.1}% 10-21 {:.1}% 22+ {:.1}% | tt {:.1}% capt {:.1}% killer {:.1}% counter {:.1}% quiet {:.1}% drop {:.1}% | cut-at-0 with tt {:.1}% | nodes w/o tt move {} cut-at-0 there {:.1}%",
+        g(0), g(1), 100.0 * g(1) as f64 / g(0).max(1) as f64, g(14) as f64 / g(0).max(1) as f64, g(13) as f64 / cut,
+        100.0 * g(2) as f64 / cut, 100.0 * g(3) as f64 / cut, 100.0 * g(4) as f64 / cut, 100.0 * g(5) as f64 / cut,
+        100.0 * g(6) as f64 / cut, 100.0 * g(7) as f64 / cut,
+        100.0 * g(8) as f64 / cut, 100.0 * g(9) as f64 / cut, 100.0 * g(10) as f64 / cut, 100.0 * g(11) as f64 / cut,
+        100.0 * g(12) as f64 / cut, 100.0 * g(15) as f64 / cut,
+        100.0 * g(16) as f64 / g(2).max(1) as f64, g(17), 100.0 * g(18) as f64 / g(17).max(1) as f64,
+    );
+}
 const KILLER_PLIES: usize = MAX_PLY as usize + 8;
 
 /// Killers and history for one thread. Kept across iterations of one search.
@@ -488,6 +545,11 @@ pub struct Heuristics {
     /// `check_ext`: plies of check extension used on the line to each ply. Written by the parent
     /// before each child, so it needs no undo (the root's children stay at 0).
     ext_line: Vec<u32>,
+    /// Move played at each ply of the current line: (board, history key + 1), 0 key = none.
+    /// Written by the parent before each child.
+    line: Vec<(u8, u16)>,
+    /// `countermove`: indexed by phase and the previous move's history key (12 kinds x 64).
+    counter: Vec<u16>,
 }
 
 impl Heuristics {
@@ -497,7 +559,29 @@ impl Heuristics {
             qkillers: vec![0; KILLER_PLIES],
             history: vec![0; 4 * 12 * 64],
             ext_line: vec![0; KILLER_PLIES + 1],
+            line: vec![(0, 0); KILLER_PLIES + 1],
+            counter: vec![0; 4 * 12 * 64],
         }
+    }
+
+    /// History key of a move without the phase: piece kind (board 0-5, drop 6-11) x target.
+    fn move_key(m: &Move) -> u16 {
+        (Self::history_index(0, m)) as u16
+    }
+
+    /// `countermove`: the counter table index for the node at `ply` (seat `phase`, moving on
+    /// `board`), or None when there is no previous move to key on.
+    fn counter_index(&self, mode: u8, phase: u8, board: usize, ply: i32) -> Option<usize> {
+        let p = ply as usize;
+        let prev = match mode {
+            1 if p >= 1 => self.line[p - 1],
+            2 => (1..=3usize).take_while(|&k| k <= p).map(|k| self.line[p - k]).find(|e| e.0 as usize == board)?,
+            _ => return None,
+        };
+        if prev.1 == 0 {
+            return None;
+        }
+        Some(phase as usize * 768 + (prev.1 - 1) as usize)
     }
 
     fn history_index(phase: u8, m: &Move) -> usize {
@@ -734,10 +818,11 @@ fn plies_until(child: &Game, board: usize, color: shakmaty::Color) -> u32 {
 /// Higher sorts first: TT move, captures by victim (then cheaper attacker), queen promotions,
 /// killers, then quiet moves and drops by history. Without history, quiet board moves come before
 /// drops as in the plain order.
-fn order_full(moves: &mut MoveList, tt_move: u16, phase: u8, ply: i32, pos: &Crazyhouse, ctx: &Ctx) {
+fn order_full(moves: &mut MoveList, tt_move: u16, phase: u8, ply: i32, pos: &Crazyhouse, ctx: &Ctx, counter: u16) {
     let killers = if ctx.opts.killers { ctx.heur.killers[ply as usize] } else { [0, 0] };
     let use_history = ctx.opts.history;
     let check_order = ctx.opts.check_order;
+    let see_order = ctx.opts.see_order;
     sort_moves_by_key(moves, |m| {
         let code = encode_move(m);
         let score = if code == tt_move && tt_move != 0 {
@@ -745,13 +830,25 @@ fn order_full(moves: &mut MoveList, tt_move: u16, phase: u8, ply: i32, pos: &Cra
         } else {
             match m {
                 Move::Normal { capture: Some(victim), role, promotion, .. } => {
-                    SCORE_CAPTURE + victim_value(*victim) * 16 - victim_value(*role) / 64
-                        + promotion.map_or(0, victim_value)
+                    let bad = see_order != 0
+                        && victim_value(*victim) < victim_value(*role)
+                        && *role != Role::King
+                        && promotion.is_none()
+                        && (if see_order == 3 { see(pos, m) <= 0 } else { see(pos, m) < 0 });
+                    let mvv = victim_value(*victim) * 16 - victim_value(*role) / 64;
+                    if !bad {
+                        SCORE_CAPTURE + mvv + promotion.map_or(0, victim_value)
+                    } else if see_order != 2 {
+                        SCORE_KILLER - (1 << 20) + mvv
+                    } else {
+                        -(1 << 20) + mvv
+                    }
                 }
                 Move::EnPassant { .. } => SCORE_CAPTURE + 100 * 16,
                 Move::Normal { promotion: Some(p), .. } => SCORE_CAPTURE + victim_value(*p),
                 _ if code == killers[0] => SCORE_KILLER + 1,
                 _ if code == killers[1] => SCORE_KILLER,
+                _ if code == counter && counter != 0 => SCORE_KILLER - 1,
                 _ => {
                     let h = if use_history {
                         ctx.heur.history[Heuristics::history_index(phase, m)]
@@ -818,7 +915,13 @@ fn alphabeta(
     let phase = game.phase;
     let (mover_board, mover_color) = game.seat_to_move();
     let pos = &game.boards[mover_board];
-    order_full(&mut moves, tt_move, phase, ply, pos, ctx);
+    let counter_idx = if ctx.opts.countermove != 0 {
+        ctx.heur.counter_index(ctx.opts.countermove, phase, mover_board, ply)
+    } else {
+        None
+    };
+    let counter = counter_idx.map_or(0, |c| ctx.heur.counter[c]);
+    order_full(&mut moves, tt_move, phase, ply, pos, ctx, counter);
 
     let (alpha0, beta0) = (alpha, beta);
     let maximise = game.team_to_move() == 1;
@@ -847,6 +950,17 @@ fn alphabeta(
         let margin = ctx.opts.fut_margin[depth as usize];
         if maximise { static_score + margin <= alpha } else { static_score - margin >= beta }
     };
+    let stat_base = 24 + (depth as usize).min(6) * 6;
+    let stat_nodes0 = ctx.nodes;
+    let mut stat_move_start = ctx.nodes;
+    if ORDER_STATS {
+        stat(stat_base, 1);
+        stat(0, 1);
+        stat(14, moves.len() as u64);
+        if tt_move == 0 {
+            stat(17, 1);
+        }
+    }
     let futile_score = if maximise { static_score + ctx.opts.fut_margin[depth.min(2) as usize] } else { static_score - ctx.opts.fut_margin[depth.min(2) as usize] };
     for (i, m) in moves.iter().enumerate() {
         let code = encode_move(m);
@@ -874,6 +988,10 @@ fn alphabeta(
             continue;
         }
         let child = game.push(*m);
+        stat_move_start = ctx.nodes;
+        if (ply as usize) < ctx.heur.line.len() {
+            ctx.heur.line[ply as usize] = (mover_board as u8, Heuristics::move_key(m) + 1);
+        }
         debug_assert_eq!(checks, child.boards[mover_board].is_check(), "gives_check {m:?}");
         // Check extension (optional): search the child deep enough that the checked seat's reply
         // is in the main search rather than at a stand-pat node, within a per-line budget.
@@ -956,6 +1074,36 @@ fn alphabeta(
             beta = beta.min(best);
         }
         if alpha >= beta {
+            if ORDER_STATS {
+                stat(stat_base + 1, 1);
+                if i == 0 { stat(stat_base + 2, 1); }
+                stat(stat_base + 3, stat_move_start - stat_nodes0);
+                stat(stat_base + 4, ctx.nodes - stat_nodes0);
+                stat(stat_base + 5, i as u64);
+                stat(1, 1);
+                stat(13, i as u64);
+                if depth == 2 && i > 0 {
+                    // 70..75: late cutoff move kind at depth 2: tt, capture, killer, quiet check, quiet, drop
+                    let k = if code == tt_move { 70 } else if !is_quiet(m) { 71 } else if killer { 72 } else if checks { 73 } else if m.is_put() { 75 } else { 74 };
+                    stat(k, 1);
+                    let f = &moves[0];
+                    let k0 = if encode_move(f) == tt_move { 76 } else if !is_quiet(f) { 77 } else { 78 };
+                    stat(k0, 1);
+                }
+                let b = match i { 0 => 2, 1 => 3, 2..=3 => 4, 4..=9 => 5, 10..=21 => 6, _ => 7 };
+                stat(b, 1);
+                let kind = if code == tt_move { 8 } else if !is_quiet(m) { 9 } else if killer { 10 } else if code == counter && counter != 0 { 11 } else if m.is_put() { 15 } else { 12 };
+                stat(kind, 1);
+                if i == 0 && code == tt_move {
+                    stat(16, 1);
+                }
+                if i == 0 && tt_move == 0 {
+                    stat(18, 1);
+                }
+            }
+            if let (true, Some(c)) = (is_quiet(m), counter_idx) {
+                ctx.heur.counter[c] = code;
+            }
             if is_quiet(m) && (ctx.opts.killers || ctx.opts.history) {
                 ctx.heur.reward(phase, m, depth, ply, &ctx.opts);
                 if ctx.opts.history {
@@ -1494,6 +1642,7 @@ fn search_depth(
                     }
                     let m = root_order[i];
                     let child = game.push(m);
+                    ctx.heur.line[0] = (game.seat_to_move().0 as u8, Heuristics::move_key(&m) + 1);
                     let (a, b) = (alpha.load(Ordering::Relaxed), beta.load(Ordering::Relaxed));
                     // After the first root move, try a null window first (PVS at the root).
                     let first = i == 0;

@@ -308,6 +308,7 @@ fn main() {
                 nodes,
                 start.elapsed().as_secs_f64()
             );
+            bughouse_uci::search::order_stats_report();
         }
         _ => eprintln!("usage: bench gen|movegen|search|detail ..."),
     }
