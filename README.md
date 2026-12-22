@@ -1,5 +1,7 @@
 # bughouse-engine
 
+_Contains vibe coding_
+
 A bughouse chess engine in Rust, with a UCI interface and a small browser UI for playing against it.
 
 Bughouse is played by two teams of two on two boards. A piece you capture goes to your partner, who
