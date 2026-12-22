@@ -1,10 +1,10 @@
-Eval quick wins from research/bughouse-strategy.md, depth 3 with stand-pat, December 2026
+Eval quick wins from docs/research/bughouse-strategy.md, depth 3 with stand-pat, December 2026
 =========================================================================================
 
 Setup: ablate --standpat, depth 3, 5 worker threads, max 300 plies, openings/balanced1000.txt.
 60 opening pairs per matchup (each opening played twice with teams swapped); errors are 95%
 pentanomial, from results/pairs.py on the .games.tsv logs. "X/Y" = X playing Y; Elo for X.
-Baseline "default" = Weights::DEFAULT at commit c73d77d (pocket_wait 0, standard values).
+Baseline "default" = Weights::DEFAULT at commit 7932a69 (pocket_wait 0, standard values).
 
 Commands
 --------

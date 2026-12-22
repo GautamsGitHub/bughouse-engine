@@ -21,7 +21,7 @@ New options (default off, also off in Options::exact()):
               first quiescence ply with no reply pending, and not in qpass mode.
 
 Nodes and time, bench detail positions10 1 thread (times: best/typical of 2-3 runs, machine idle;
-master = rust/target/release/bench at fb39d94-equivalent search, same node counts)
+master = rust/target/release/bench at dc32bdf-equivalent search, same node counts)
                       d6 nodes   time    d7 nodes   time    d7 qnode share
 master                1,468,874  1.21s   4,332,115  3.34s   55.7% (d6 64.2%)
 this branch default   1,468,874  0.95s   4,332,115  2.75s   55.7%   (1.27x d6, 1.21x d7)

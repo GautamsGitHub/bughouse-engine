@@ -20,11 +20,11 @@ Design (src/search.rs)
     The result's nodes/qnodes include the helpers' nodes; the on_depth info lines show
     thread 0's nodes only.
 - alphabeta, quiescence, Ctx, Ctx::tick and search_depth are unchanged. Nothing was reused from
-  depth1-threads: a separate Control per helper made an abort field in Ctx unnecessary.
+  depth1-threads (tag exp/P-03-pv-help): a separate Control per helper made an abort field in Ctx unnecessary.
 - bench: BENCH_THREADS (match: threads per engine, default 1) and BENCH_HASH_MB (search, detail,
   match: TT size, default 16). Documented in the bench.rs header.
 
-1-thread identity (master binary at fb39d94 vs this branch)
+1-thread identity (master binary at dc32bdf vs this branch)
 -----------------------------------------------------------
 `bench detail bench/positions10.txt {5,6} 1`, default and BENCH_OPTS=lazysmp: per-position
 best move, score, nodes, seldepth and qnodes are identical to master (only the time column

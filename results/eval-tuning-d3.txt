@@ -1,7 +1,7 @@
 Eval tuning at depth 3, reference search with stand-pat (ablate --standpat), December 2026
 =========================================================================================
 
-Baseline: Weights::DEFAULT as of commit d4b2777 (pocket_wait = 0, phase_board = 0,
+Baseline: Weights::DEFAULT as of commit f69e652 (pocket_wait = 0, phase_board = 0,
 drop_danger = 0, everything else 100). "X/default" is the variant X against that default; Elo is
 for X. Each opening is played twice with the teams swapped; error bars are 95% from the
 pentanomial statistics (the opening pair is the sample). Fixed depth 3, max 300 plies,

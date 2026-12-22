@@ -1,4 +1,4 @@
-//! Reference copy of `evaluate_with` as of commit 76eac37 (before the speed rewrite).
+//! Reference copy of `evaluate_with` as of commit bfdbd91 (before the speed rewrite).
 //! Shared by tests/eval_identical.rs and src/bin/evalbench.rs: the new evaluation must return
 //! exactly the same value on every position and weight set (with the newer flags left off).
 #![allow(dead_code)]

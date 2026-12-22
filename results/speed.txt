@@ -6,7 +6,7 @@ so load changed between runs. Treat single numbers as +-10%. The final compariso
 binaries in the same window.
 
 Step                                   nps (1 thread)   push quiet  push capture  evaluate  legal_moves
-0 master (8baa5b5)                     1.01-1.02 M      341 ns      762 ns        574 ns    219 ns
+0 master (c043808)                     1.01-1.02 M      341 ns      762 ns        574 ns    219 ns
 a target-cpu=native (.cargo/config)    1.02-1.03 M      336         695           586       223
 b pockets edited in place              1.09-1.11 M      340         392           579       221
 c quick legal-move probe in terminal   1.16-1.17 M      161         223           577       228

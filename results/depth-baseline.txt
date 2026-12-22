@@ -1,4 +1,4 @@
-Depth work: baseline before any change (master 889c246, 2026-12-21)
+Depth work: baseline before any change (master 08e2f14, 2026-12-21)
 =====================================================================
 
 Default options, SYM order, 16 MB TT, bench/positions10.txt (in this repo), `bench detail <depth> <threads>`.
