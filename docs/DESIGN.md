@@ -129,11 +129,17 @@ optimisation, the largest single gain ([V-02](experiments/V-02-push-and-build.md
 | `evalbench`, `evalstats` | evaluation speed and the size of each term |
 | `match` | the evaluation against material only, at a fixed time per move |
 | `play`, `replay` | write and replay games as bughouse PGN |
-| `ui` | the browser UI |
+| `ui` | the browser UI: an HTTP server around `src/session.rs` |
 
 `replay` assumes the old `skew` order. For games written now, set `BUGHOUSE_ORDER=sym`.
 
 `ablate --standpat` uses a small reference search of its own rather than the engine's search.
+
+The browser UI also builds without a server (`web/build.py`, `src/web.rs`, `web/backend.js`). The page holds
+the game in one WebAssembly instance and searches in another, in a Web Worker. Threads in WebAssembly need
+special HTTP headers, which many static hosts cannot send, so there is one. A search cannot be interrupted
+there either: the page terminates the worker and starts a new one, which loses the hash table. So this
+build does not ponder.
 
 Data: `openings/balanced1000-sym.txt` for matches (`balanced1000.txt` is the older `skew` set),
 `bench/positions10.txt` for benchmarks, and `bench/positions40.txt`, the larger set it came from.

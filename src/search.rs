@@ -1627,81 +1627,83 @@ fn search_depth(
     let root_nodes: Vec<AtomicU64> = root_order.iter().map(|_| AtomicU64::new(0)).collect();
     let first_done = AtomicBool::new(false);
 
-    std::thread::scope(|scope| {
-        for heur in heuristics.iter_mut() {
-            let (alpha, beta, next, best, (total_nodes, total_qnodes), seldepth, stopped) =
-                (&alpha, &beta, &next, &best, (&total_nodes, &total_qnodes), &seldepth, &stopped);
-            let root_nodes = &root_nodes;
-            let first_done = &first_done;
-            scope.spawn(move || {
-                let mut ctx = Ctx { nodes: 0, qnodes: 0, seldepth: 0, control, tt, opts, heur };
-                loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= root_order.len() || stopped.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    // Young brothers wait: the other root moves start once the first has set a
-                    // bound, so they can use a null window instead of searching blind.
-                    while i > 0 && !first_done.load(Ordering::Acquire) {
-                        if stopped.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        std::thread::sleep(std::time::Duration::from_micros(100));
-                    }
-                    if stopped.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let m = root_order[i];
-                    let child = m.play(game);
-                    let (a, b) = (alpha.load(Ordering::Relaxed), beta.load(Ordering::Relaxed));
-                    // After the first root move, try a null window first (PVS at the root).
-                    let first = i == 0;
-                    let nodes_before = ctx.nodes;
-                    let bounded = if maximise { a > -INF } else { b < INF };
-                    let result = if opts.pvs && !first && bounded {
-                        let (na, nb) = if maximise { (a, a + 1) } else { (b - 1, b) };
-                        match alphabeta(&child, depth - 1, na, nb, 1, &mut ctx) {
-                            Ok(s) if (maximise && s > a) || (!maximise && s < b) => {
-                                let (a, b) =
-                                    (alpha.load(Ordering::Relaxed), beta.load(Ordering::Relaxed));
-                                alphabeta(&child, depth - 1, a, b, 1, &mut ctx)
-                            }
-                            other => other,
-                        }
-                    } else {
-                        alphabeta(&child, depth - 1, a, b, 1, &mut ctx)
-                    };
-                    let score = match result {
-                        Ok(s) => s,
-                        Err(Stopped) => {
-                            stopped.store(true, Ordering::Relaxed);
-                            break;
-                        }
-                    };
-                    root_nodes[i].store(ctx.nodes - nodes_before, Ordering::Relaxed);
-                    let mut guard = best.lock().unwrap();
-                    if maximise {
-                        if score > guard.0 {
-                            *guard = (score, Some(m));
-                        }
-                        alpha.fetch_max(guard.0, Ordering::Relaxed);
-                    } else {
-                        if score < guard.0 {
-                            *guard = (score, Some(m));
-                        }
-                        beta.fetch_min(guard.0, Ordering::Relaxed);
-                    }
-                    drop(guard);
-                    if i == 0 {
-                        first_done.store(true, Ordering::Release);
-                    }
+    let work = |heur: &mut Heuristics| {
+        let mut ctx = Ctx { nodes: 0, qnodes: 0, seldepth: 0, control, tt, opts, heur };
+        loop {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= root_order.len() || stopped.load(Ordering::Relaxed) {
+                break;
+            }
+            // Young brothers wait: the other root moves start once the first has set a
+            // bound, so they can use a null window instead of searching blind.
+            while i > 0 && !first_done.load(Ordering::Acquire) {
+                if stopped.load(Ordering::Relaxed) {
+                    break;
                 }
-                total_nodes.fetch_add(ctx.nodes as usize, Ordering::Relaxed);
-                total_qnodes.fetch_add(ctx.qnodes as usize, Ordering::Relaxed);
-                seldepth.fetch_max(ctx.seldepth, Ordering::Relaxed);
-            });
+                std::thread::sleep(std::time::Duration::from_micros(100));
+            }
+            if stopped.load(Ordering::Relaxed) {
+                break;
+            }
+            let m = root_order[i];
+            let child = m.play(game);
+            let (a, b) = (alpha.load(Ordering::Relaxed), beta.load(Ordering::Relaxed));
+            // After the first root move, try a null window first (PVS at the root).
+            let first = i == 0;
+            let nodes_before = ctx.nodes;
+            let bounded = if maximise { a > -INF } else { b < INF };
+            let result = if opts.pvs && !first && bounded {
+                let (na, nb) = if maximise { (a, a + 1) } else { (b - 1, b) };
+                match alphabeta(&child, depth - 1, na, nb, 1, &mut ctx) {
+                    Ok(s) if (maximise && s > a) || (!maximise && s < b) => {
+                        let (a, b) =
+                            (alpha.load(Ordering::Relaxed), beta.load(Ordering::Relaxed));
+                        alphabeta(&child, depth - 1, a, b, 1, &mut ctx)
+                    }
+                    other => other,
+                }
+            } else {
+                alphabeta(&child, depth - 1, a, b, 1, &mut ctx)
+            };
+            let score = match result {
+                Ok(s) => s,
+                Err(Stopped) => {
+                    stopped.store(true, Ordering::Relaxed);
+                    break;
+                }
+            };
+            root_nodes[i].store(ctx.nodes - nodes_before, Ordering::Relaxed);
+            let mut guard = best.lock().unwrap();
+            if maximise {
+                if score > guard.0 {
+                    *guard = (score, Some(m));
+                }
+                alpha.fetch_max(guard.0, Ordering::Relaxed);
+            } else {
+                if score < guard.0 {
+                    *guard = (score, Some(m));
+                }
+                beta.fetch_min(guard.0, Ordering::Relaxed);
+            }
+            drop(guard);
+            if i == 0 {
+                first_done.store(true, Ordering::Release);
+            }
         }
-    });
+        total_nodes.fetch_add(ctx.nodes as usize, Ordering::Relaxed);
+        total_qnodes.fetch_add(ctx.qnodes as usize, Ordering::Relaxed);
+        seldepth.fetch_max(ctx.seldepth, Ordering::Relaxed);
+    };
+    // A single worker needs no thread of its own. WebAssembly has none to give.
+    if let [heur] = heuristics {
+        work(heur);
+    } else {
+        std::thread::scope(|scope| {
+            for heur in heuristics.iter_mut() {
+                scope.spawn(|| work(heur));
+            }
+        });
+    }
 
     if stopped.load(Ordering::Relaxed) {
         return Err(Stopped);
