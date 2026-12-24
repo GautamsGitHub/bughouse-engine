@@ -244,8 +244,7 @@ impl State {
     fn add_move(&mut self, board: usize, m: Move) {
         let g = self.game();
         let color = g.boards[board].turn();
-        let next = if self.clock.is_some() { g.play_on(board, m) } else { Some(g.push(m)) };
-        let next = next.expect("the move was legal");
+        let next = g.play_real(board, m).expect("the move was legal");
         let mut san = SanPlus::from_move(g.boards[board].clone(), m).to_string();
         if self.clock.is_some() && next.result.is_none() {
             // The player may still be given a piece to block with.
@@ -557,7 +556,7 @@ impl Server {
                 });
             }
         });
-        self.current(task)?;
+        drop(self.current(task)?);
         Some(Found { best: result.best.map(|m| (result.best_board, m)), scores })
     }
 
@@ -754,7 +753,7 @@ fn state_json(st: &State) -> String {
         "{{\"team\":{},\"seats\":[{}],\"delay\":{delay},\"boards\":[{}],\"log\":[{}],\"result\":{},\"message\":\"{}\",\
 \"engine\":{{\"status\":\"{status}\",\"canMove\":{},\"elapsedMs\":{},\"history\":[{}],\"stability\":{{\"streak\":{},\"swing\":{},\"value\":{},\"label\":\"{}\"}}}}}}",
         st.team,
-        g.seats()
+        g.order.seats()
             .iter()
             .map(|&(b, c)| format!("[{b},\"{}\"]", color_name(c)))
             .collect::<Vec<_>>()
