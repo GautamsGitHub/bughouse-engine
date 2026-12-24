@@ -530,12 +530,9 @@ fn evaluate_impl(game: &Game, w: &Weights) -> i32 {
 #[inline(always)]
 fn evaluate_from(game: &Game, w: &Weights, mut terms: impl FnMut(usize, i32, i32) -> [(Score, i32); 2]) -> i32 {
     let [a, b] = &game.boards;
-    let phase_now = game.phase as i32;
-    // Plies until a seat moves next, from its index in the game's order.
-    let order = game.order;
+    // By the number of plies until a seat moves next.
     let wait = |board: usize, color: Color| {
-        let idx = order.index_of(board, color) as i32;
-        let pct = WAIT_PERCENT[((idx - phase_now).rem_euclid(4)) as usize];
+        let pct = WAIT_PERCENT[game.plies_until(board, color).min(3) as usize];
         // Scale the discount, not the percent: weight 0 means no discount.
         100 - scale(100 - pct, w.pocket_wait)
     };

@@ -6,7 +6,8 @@
 //!   bench prof <file> <reps>                       cost of legal_moves, evaluate, hash, push
 //!   bench match <openings> <games> <movetime-ms> <workers> <max-plies> <optsA> <optsB>
 //!                                                  play two search option sets against each other
-//! BUGHOUSE_ORDER (skew, sym, mix) sets the seat order of loaded positions (default: the engine's).
+//! BUGHOUSE_ORDER (sym, skew, mix, delay) sets the timing of loaded positions (default: the engine's).
+//! BENCH_MOVETIME_MS (detail only) limits the time per position; <depth> is then an upper limit.
 //! BENCH_OPTS (search, detail) sets search options, e.g. "qsp" or "plain,nott"; see Options::parse.
 //! BENCH_HASH_MB (search, detail, match) sets the TT size per engine (default DEFAULT_HASH_MB, 16).
 //! BENCH_THREADS (match only) sets the search threads per engine (default 1). Each worker plays
@@ -15,7 +16,7 @@ use std::io::{self, BufRead, Write};
 use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
-use bughouse_uci::game::Game;
+use bughouse_uci::game::{Game, Timing};
 use bughouse_uci::eval::evaluate;
 use bughouse_uci::search::{search_with, Control, Options, TranspositionTable, DEFAULT_HASH_MB};
 use shakmaty::{fen::Fen, EnPassantMode, Position};
@@ -41,7 +42,7 @@ fn load(path: &str) -> Vec<Game> {
         .map(|l| {
             let l = l.unwrap();
             let (a, b) = l.split_once('|').unwrap();
-            Game::from_fens_with(a.trim(), b.trim(), bughouse_uci::game::SeatOrder::from_env()).unwrap()
+            Game::from_fens_timed(a.trim(), b.trim(), Timing::from_env()).unwrap()
         })
         .collect()
 }
@@ -81,8 +82,9 @@ fn play_options_game(
         let control = Control { stop: &stop, deadline: Some(Instant::now() + movetime), eval: &evaluate };
         let res = search_with(&game, 64, threads, &control, opts[side], &tts[side], |_| {});
         match res.best {
-            Some(m) => game = game.push(m),
-            None => return (0, plies),
+            Some(m) => game = game.play_real(res.best_board, m).expect("the search returns legal moves"),
+            // Under Delay: the side to move is stuck and cannot be saved. The score says who won.
+            None => return (res.score.signum(), plies),
         }
     }
     (0, max_plies)
@@ -280,24 +282,31 @@ fn main() {
             let depth: u32 = args[3].parse().unwrap();
             let threads: usize = args[4].parse().unwrap();
             let stop = AtomicBool::new(false);
-            let control = Control { stop: &stop, deadline: None, eval: &evaluate };
+            let movetime = std::env::var("BENCH_MOVETIME_MS")
+                .ok()
+                .map(|v| std::time::Duration::from_millis(v.parse().expect("BENCH_MOVETIME_MS")));
             let mut nodes = 0u64;
             let start = Instant::now();
             for (i, g) in games.iter().enumerate() {
                 let t = Instant::now();
+                let control = Control { stop: &stop, deadline: movetime.map(|d| t + d), eval: &evaluate };
                 let tt = TranspositionTable::new(hash_mb());
                 let res = search_with(g, depth, threads, &control, opts(), &tt, |_| {});
                 nodes += res.nodes;
                 let mv = res
                     .best
                     .as_ref()
-                    .map(|m| m.to_uci(shakmaty::CastlingMode::Standard).to_string())
+                    .map(|m| {
+                        let text = m.to_uci(shakmaty::CastlingMode::Standard);
+                        if g.timing == Timing::Delay { format!("{}:{text}", ["A", "B"][res.best_board]) } else { text.to_string() }
+                    })
                     .unwrap_or_else(|| "-".into());
                 println!(
-                    "{i:3} {mv:8} {:7} {:10} {:8.3} sel {} q {}",
+                    "{i:3} {mv:8} {:7} {:10} {:8.3} depth {} sel {} q {}",
                     res.score,
                     res.nodes,
                     t.elapsed().as_secs_f64(),
+                    res.depth,
                     res.seldepth,
                     res.qnodes
                 );

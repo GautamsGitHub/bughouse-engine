@@ -6,7 +6,7 @@
 //! Move tokens follow pychess's bpgn: cycle number, board letter, '.', SAN.
 //! Board letter: A/B for White's move on that board, a/b for Black's.
 //! Moves are listed in the game's seat order (default SYM: A-White, B-White, A-Black, B-Black;
-//! BUGHOUSE_ORDER selects another). Replay them with the same BUGHOUSE_ORDER.
+//! BUGHOUSE_ORDER selects another, or delay, where they are listed as played). Replay them with the same BUGHOUSE_ORDER.
 
 use std::io::Write;
 use std::sync::atomic::AtomicBool;
@@ -16,7 +16,7 @@ use bughouse_uci::eval::{evaluate, evaluate_material};
 use bughouse_uci::game::Game;
 use bughouse_uci::search::{search, Control};
 use shakmaty::san::SanPlus;
-use shakmaty::{Color, Move};
+use shakmaty::{Color, Move, Position};
 
 fn seat_letter(board: usize, colour: Color) -> char {
     match (board, colour) {
@@ -28,16 +28,22 @@ fn seat_letter(board: usize, colour: Color) -> char {
 }
 
 fn play_game(candidate_team: u8, movetime: Duration, max_plies: usize) -> (Vec<String>, Option<i32>) {
-    let mut game = Game::start_with(bughouse_uci::game::SeatOrder::from_env());
+    let mut game = Game::start_timed(bughouse_uci::game::Timing::from_env());
     let mut tokens = Vec::new();
     let mut plies = 0;
+    let mut result = None;
     while game.result.is_none() && plies < max_plies {
-        let (board, colour) = game.seat_to_move();
         let eval: &(dyn Fn(&Game) -> i32 + Sync) = if game.team_to_move() == candidate_team { &evaluate } else { &evaluate_material };
         let stop = AtomicBool::new(false);
         let control = Control { stop: &stop, deadline: Some(Instant::now() + movetime), eval };
         let res = search(&game, 64, 1, &control, |_| {});
-        let Some(m): Option<Move> = res.best else { break };
+        let Some(m): Option<Move> = res.best else {
+            // Under Delay: the side to move is stuck and cannot be saved. The score says who won.
+            result = Some(res.score);
+            break;
+        };
+        let board = res.best_board;
+        let colour = game.boards[board].turn();
 
         let mut scratch = game.boards[board].clone();
         let san = SanPlus::from_move_and_play_unchecked(&mut scratch, m.clone());
@@ -47,10 +53,10 @@ fn play_game(candidate_team: u8, movetime: Duration, max_plies: usize) -> (Vec<S
         let san_text = if san_text.starts_with('@') { format!("P{san_text}") } else { san_text };
         tokens.push(format!("{cycle}{}. {san_text}", seat_letter(board, colour)));
 
-        game = game.push(m);
+        game = game.play_real(board, m).expect("the search returns legal moves");
         plies += 1;
     }
-    (tokens, game.result)
+    (tokens, game.result.or(result))
 }
 
 fn write_bpgn(path: &str, tokens: &[String], result: Option<i32>, game_no: usize, candidate_team: u8) {
