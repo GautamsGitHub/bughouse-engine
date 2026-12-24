@@ -4,12 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Bughouse vs engine</title>
+<meta name="claude:search" content="Play bughouse chess against an engine: two boards side by side, where pieces you capture on one board can be dropped on the other. You play one side on each board by clicking or dragging. Dark theme, untimed or a fixed number of seconds per move.">
 <link rel="stylesheet" href="/pieces.css">
 <style>
   :root {
     --bg: #161512; --panel: #262421; --panel2: #302e2c; --text: #bababa; --bright: #e8e6e3;
     --muted: #8b8984; --accent: #3692e7; --good: #629924; --warn: #d59120; --bad: #cc3333;
-    --light: #f0d9b5; --dark: #b58863; --sq: min(5.2vw, 8.4vh);
+    --light: #f0d9b5; --dark: #b58863; --sq: min((100vw - 430px) / 16, 8.4vh);
   }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 "Noto Sans", system-ui, sans-serif; }
@@ -94,6 +95,36 @@
   .moves .m small { color: var(--muted); margin-right: 3px; }
   .moves .m.you { color: #8fc0f0; }
   .hint { font-size: 12px; color: var(--muted); }
+  select { background: var(--panel2); color: var(--bright); border: 1px solid #444; border-radius: 3px; padding: 5px 6px; font: inherit; }
+  a { color: var(--accent); }
+  dialog { background: var(--panel); color: var(--text); border: 1px solid #000; border-radius: 6px; padding: 18px 20px; width: min(460px, calc(100vw - 24px)); }
+  dialog::backdrop { background: rgba(0,0,0,.6); }
+  dialog h2 { margin: 0 0 8px; font-size: 20px; color: var(--bright); }
+  dialog p { margin: 0 0 10px; }
+  fieldset { border: 0; margin: 0 0 14px; padding: 0; }
+  legend { padding: 0; margin-bottom: 4px; color: var(--bright); font-weight: 600; }
+  fieldset label { display: flex; align-items: center; gap: 8px; padding: 5px 0; }
+  fieldset input[type=radio] { flex: none; }
+
+  /* Narrow windows: the panel goes below the boards. */
+  @media (max-width: 1100px) {
+    :root { --sq: min(5.6vw, 8.4vh); }
+    main { flex-wrap: wrap; }
+    aside { width: 100%; max-width: 640px; }
+    #order { display: none; }
+  }
+  /* Phones held upright: one board above the other, both on the screen. */
+  @media (max-width: 1100px) and (orientation: portrait) {
+    :root { --sq: min(11vw, 3.9vh); }
+    header { padding: 5px 10px; }
+    header h1 { font-size: 15px; }
+    main { flex-direction: column; align-items: center; gap: 8px; padding: 6px 8px; }
+    .boardcol { gap: 1px; }
+    .player { height: 20px; }
+    .boardname { left: -16px; }
+    /* What you must know to move stays next to the boards. */
+    aside { gap: 8px; }
+  }
   .promo { position: fixed; inset: 0; background: rgba(0,0,0,.55); display: none; align-items: center; justify-content: center; z-index: 20; }
   .promo.show { display: flex; }
   .promo .cg-wrap { display: flex; gap: 6px; background: var(--panel); padding: 10px; border-radius: 6px; }
@@ -145,20 +176,48 @@
     <div class="card">
       <h2>Game</h2>
       <div class="row">
-        <label><input type="radio" name="format" value="fixed" checked> Fixed order, no clock</label>
-        <label><input type="radio" name="format" value="delay"> Delay</label>
-        <label><input type="number" id="seconds" min="1" max="600" value="10"> s per move</label>
-      </div>
-      <div class="row">
         <button id="undo">Take back</button>
-        <button id="new1">New: A-White + B-Black</button>
-        <button id="new2">New: B-White + A-Black</button>
+        <button id="newbtn">New game</button>
       </div>
+      <div class="row" id="thinkrow">
+        <label>Engine thinks
+          <select id="think">
+            <option value="1">1 second</option>
+            <option value="2">2 seconds</option>
+            <option value="5">5 seconds</option>
+            <option value="15">15 seconds</option>
+            <option value="0">until you click Move now</option>
+          </select></label>
+      </div>
+      <div class="row hint"><span><a href="https://github.com/GautamsGitHub/bughouse-engine">Source code</a> (GPL-3.0-or-later)</span></div>
     </div>
   </aside>
 </main>
+<dialog id="newdialog">
+  <form method="dialog">
+    <h2>New game</h2>
+    <p>Bughouse is chess on two boards. You play one side on each board, and the engine plays the other two.
+      A piece you capture on one board goes to your pocket on the other, where you can drop it on an empty
+      square instead of moving.</p>
+    <fieldset>
+      <legend>You play</legend>
+      <label><input type="radio" name="team" value="1" checked> White on board A, Black on board B</label>
+      <label><input type="radio" name="team" value="2"> Black on board A, White on board B</label>
+    </fieldset>
+    <fieldset>
+      <legend>Format</legend>
+      <label><input type="radio" name="format" value="fixed" checked> <span>No clock: the four players move in a fixed order</span></label>
+      <label><input type="radio" name="format" value="delay"> <span>Timed: both boards at once,
+        <input type="number" id="seconds" min="1" max="600" value="10"> s per move</span></label>
+    </fieldset>
+    <div class="row">
+      <button type="submit" class="primary" value="start">Start</button>
+    </div>
+  </form>
+</dialog>
 <div class="promo" id="promo"><div class="cg-wrap" id="promoopts"></div></div>
 
+<!-- web/build.py puts the engine here -->
 <script>
 const ROLE = { p: "pawn", n: "knight", b: "bishop", r: "rook", q: "queen", k: "king" };
 const POCKET_ORDER = ["p", "n", "b", "r", "q"];
@@ -176,10 +235,16 @@ async function api(path) {
   const id = ++requests;
   open++;
   try {
-    const r = await fetch(path, { cache: "no-store" });
-    const next = await r.json();
+    // The browser build has the engine in the page; otherwise ask the local server.
+    const next = typeof localApi === "function" ? await localApi(path)
+      : await (await fetch(path, { cache: "no-store" })).json();
     if (id < applied) return;   // overtaken by a newer reply
     applied = id; S = next; receivedAt = performance.now();
+  } catch (e) {
+    console.error(e);
+    document.getElementById("msg").textContent = typeof localApi === "function"
+      ? "The engine could not start. Try a recent version of your browser." : "No reply from the server.";
+    return;
   } finally { open--; }
   render();
 }
@@ -261,8 +326,11 @@ function render() {
   start.style.display = stopped() && !S.result ? "" : "none";
   start.textContent = S.delay && S.delay.started ? "Resume" : "Start the clocks";
   document.getElementById("pausebtn").style.display = S.delay && S.delay.running && !S.result ? "" : "none";
-  document.getElementById("undo").disabled = !!S.delay;
-  document.getElementById("msg").textContent = S.message || "";
+  document.getElementById("undo").disabled = !!S.delay || !S.log.length;
+  document.getElementById("thinkrow").style.display = S.delay ? "none" : "";
+  document.getElementById("think").value = String((S.think || 0) / 1000);
+  document.getElementById("msg").textContent = window.engineFailed
+    ? "The engine stopped working. Start a new game." : S.message || "";
 
   renderEngine();
   renderMoves();
@@ -420,7 +488,7 @@ function fmtMs(ms) { return ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(ms < 10
 function fmtNodes(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(0) + "k" : n; }
 // Under Delay the best move may be on either board.
 const moveText = d => (S.delay && d.board !== null ? "AB"[d.board] + " " : "") + (d.san || "–");
-const ENGINE_IDLE = "The engine thinks on its turn and moves when you click.";
+const engineIdle = () => S.think ? "The engine thinks on its turn." : "The engine thinks on its turn and moves when you click.";
 const ENGINE_STATUS = { thinking: "Thinking", holding: "Waiting", stuck: "Waiting", pondering: "Pondering" };
 const ENGINE_NOTE = { holding: "Waiting for your move before playing.", stuck: "Waiting for a piece to block.",
                       pondering: "Thinking on your time." };
@@ -429,7 +497,7 @@ function renderEngine() {
   const on = E.status !== "idle";
   busyEl.style.display = on ? "" : "none";
   document.getElementById("engineidle").style.display = on ? "none" : "";
-  document.getElementById("engineidle").textContent = !S.delay ? ENGINE_IDLE : S.result ? "" : "The engine manages its own time.";
+  document.getElementById("engineidle").textContent = !S.delay ? engineIdle() : S.result ? "" : "The engine manages its own time.";
   document.getElementById("gobtn").disabled = !E.canMove;
   if (!on) return;
   const H = E.history, last = H[H.length - 1], st = E.stability;
@@ -478,18 +546,20 @@ function renderMoves() {
 
 document.getElementById("gobtn").onclick = () => api("/go");
 document.getElementById("undo").onclick = () => { sel = null; api("/undo"); };
-function newGame(team) {
-  const delay = document.querySelector("input[name=format]:checked").value === "delay";
+const dialog = document.getElementById("newdialog");
+document.getElementById("newbtn").onclick = () => dialog.showModal();
+document.querySelector("#newdialog form").onsubmit = () => {
+  const picked = name => document.querySelector(`input[name=${name}]:checked`).value;
   const seconds = Math.min(600, Math.max(1, Math.round(+document.getElementById("seconds").value) || 10));
-  const seatsText = team === 1 ? "A-White + B-Black" : "B-White + A-Black";
-  if (!confirm(`Start a new game as ${seatsText}${delay ? `, ${seconds} seconds per move` : ", no clock"}?`)) return;
-  sel = null; api(`/new?team=${team}` + (delay ? `&delay=${seconds}` : ""));
-}
-document.getElementById("new1").onclick = () => newGame(1);
-document.getElementById("new2").onclick = () => newGame(2);
+  sel = null; window.engineFailed = false;
+  api(`/new?team=${picked("team")}` + (picked("format") === "delay" ? `&delay=${seconds}` : ""));
+};
+document.getElementById("seconds").onfocus = () => { document.querySelector("input[name=format][value=delay]").checked = true; };
+document.getElementById("think").onchange = e => api("/think?seconds=" + e.target.value);
 document.getElementById("startbtn").onclick = () => api("/start");
 document.getElementById("pausebtn").onclick = () => api("/pause");
 window.addEventListener("keydown", e => {
+  if (dialog.open) return;
   if (e.code === "Space" && S && S.engine.canMove && e.target.type !== "number") { e.preventDefault(); api("/go"); }
   if (e.code === "Escape") { sel = null; render(); }
 });
@@ -504,9 +574,10 @@ setInterval(() => {
   nextPoll = performance.now() + (running ? 200 : 400);
   api("/state");
 }, 50);
-// After a reload, offer the format of the running game again.
-api("/state").then(() => {
-  if (!S.delay) return;
+// The browser build starts with a new game. The server may have one running: offer its format again.
+if (typeof localApi === "function") { api("/think?seconds=2"); dialog.showModal(); }
+else api("/state").then(() => {
+  if (!S || !S.delay) return;
   document.querySelector("input[name=format][value=delay]").checked = true;
   document.getElementById("seconds").value = S.delay.seconds;
 });

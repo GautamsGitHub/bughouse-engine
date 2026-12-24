@@ -8,4 +8,7 @@ pub mod clock;
 pub mod eval;
 pub mod game;
 pub mod search;
+pub mod session;
 pub mod uci;
+#[cfg(target_arch = "wasm32")]
+pub mod web;

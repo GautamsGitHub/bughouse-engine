@@ -27,6 +27,11 @@ impl Clock {
         Clock { per_move, face: Face::Stopped([per_move; 2]) }
     }
 
+    /// Clocks running with `left` on each board.
+    pub fn running_with(per_move: Duration, left: [Duration; 2], now: Instant) -> Clock {
+        Clock { per_move, face: Face::Running(left.map(|d| now + d)) }
+    }
+
     pub fn running(&self) -> bool {
         matches!(self.face, Face::Running(_))
     }

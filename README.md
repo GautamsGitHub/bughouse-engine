@@ -4,6 +4,8 @@ _Contains vibe coding_
 
 A bughouse chess engine in Rust, with a UCI interface and a small browser UI for playing against it.
 
+**[Play it in your browser](https://gautamsgithub.github.io/bughouse-engine/)**, with nothing to install.
+
 Bughouse is played by two teams of two on two boards. A piece you capture goes to your partner, who
 may drop it on their own board instead of making a move.
 
@@ -47,12 +49,24 @@ cargo run --release --bin ui
 ```
 
 Open http://localhost:8080. You play one whole team, in one of two formats:
-- **Untimed:** fixed turn order. The engine thinks without a limit and plays when you press "Move now".
-- **Delay:** choose the seconds per move (default 10) and press "Start the clocks". You may move on either
+- **No clock:** fixed turn order. The engine thinks until you press "Move now", or for a time you choose.
+- **Timed** (delay mode): choose the seconds per move (default 10) and press "Start the clocks". You may move on either
   board whenever it is your turn there. If your time runs out, you lose.
 
 To choose the port, threads and hash size in MB:
 `cargo run --release --bin ui -- 8080 4 64`.
+
+### Browser UI without a server
+
+```
+rustup target add wasm32-wasip1
+web/build.py
+```
+
+This writes `target/web/index.html`: the same page with the engine inside as WebAssembly, in one file of
+about 300 KB. Open it directly or put it on any static host. Publishing a GitHub release builds it,
+attaches it to the release and deploys it to the page linked at the top. It needs Python 3 to build. The engine uses
+one thread and does not think on your time, so it is weaker than the local server.
 
 ### UCI
 
