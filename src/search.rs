@@ -612,6 +612,9 @@ impl Ctx<'_> {
 #[derive(Debug, Clone)]
 pub struct SearchResult {
     pub best: Option<Move>,
+    /// The board `best` is played on. Under Delay it can be board A although board B's seat is
+    /// the one to move (a swap).
+    pub best_board: usize,
     /// Team 1's point of view.
     pub score: i32,
     pub depth: u32,
@@ -1628,7 +1631,7 @@ pub fn search_with(
     tt: &TranspositionTable,
     mut on_depth: impl FnMut(&SearchResult),
 ) -> SearchResult {
-    let mut best = SearchResult { best: None, score: 0, depth: 0, seldepth: 0, nodes: 0, qnodes: 0 };
+    let mut best = SearchResult { best: None, best_board: game.seat_to_move().0, score: 0, depth: 0, seldepth: 0, nodes: 0, qnodes: 0 };
     if game.result.is_some() {
         return best;
     }
@@ -1679,6 +1682,7 @@ pub fn search_with(
                 if leaf_ok || mate || best.best.is_none() {
                     best = SearchResult {
                         best: r.best,
+                        best_board: game.seat_to_move().0,
                         score: r.score,
                         depth,
                         seldepth: r.seldepth.max(0) as u32,
