@@ -82,15 +82,6 @@ impl SeatOrder {
         }
     }
 
-    /// The order named by the BUGHOUSE_ORDER environment variable, else the default. For tools
-    /// and match runners; the library itself never reads the environment.
-    pub fn from_env() -> SeatOrder {
-        match std::env::var("BUGHOUSE_ORDER") {
-            Ok(s) if !s.trim().is_empty() => SeatOrder::parse(&s).expect("BUGHOUSE_ORDER"),
-            _ => SeatOrder::default(),
-        }
-    }
-
     /// Phases consistent with both boards' sides to move: before phase q, a board whose seats
     /// have moved once in this cycle has Black to move, otherwise White.
     fn phases_matching(self, turns: [Color; 2]) -> impl Iterator<Item = u8> {

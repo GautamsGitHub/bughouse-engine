@@ -36,6 +36,10 @@ Speedups with identical results have been the safe wins.
 **Planned, but not a strength idea:** T-02, real UCI time control. `go` ignores `wtime` and `btime`, and
 stops at depth 3 unless a depth is given.
 
+**Available, off by default:** M-02, [Delay timing](experiments/M-02-delay-timing.md) (`Timing::Delay`): a fixed
+time per move with either board playable. Same average depth as `sym` in 10 s. Strength not tested. Next:
+real games, then M-03, a time bank (not tried).
+
 **Considered and rejected without a test:**
 - S-13, null-move pruning: passing is not free in bughouse, and the shogi-engine author H.G. Muller
   reports that useless drops score below a null move.

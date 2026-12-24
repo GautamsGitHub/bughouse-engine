@@ -31,6 +31,24 @@ board before it answers, which is a large advantage ([M-01](experiments/M-01-sea
 The price of `sym` is that a team often moves twice in a row. Alpha-beta cannot cut off between those
 two plies, so each depth costs about three times the nodes. This shapes much of the search work.
 
+### Delay timing
+
+`Timing` is either `Ordered` (one of the orders above) or `Delay`: a fixed time per move, nothing banked
+([M-02](experiments/M-02-delay-timing.md)). Pausing between a team's two moves only gives the opponent an
+option, so a turn is one move on each board.
+
+- **Order within a turn.** It matters only if the first move captures a role the partner lacks and the
+  partner drops it. The search follows `sym`, plus *swaps*: board A captures first, then board B drops
+  that piece. Phases 4 and 5 are the positions after a swap.
+- **Checkmate** is final at once only if no drop could block it. Otherwise the mated team still gets its
+  turn to supply a piece.
+- **Real play** uses `Game::play_on`, which accepts a move on either board. When each team is on move on
+  one board, the UI's controller searches both "move now" and "wait" (`with_team_on_turn`).
+- **Known gap:** a team that mates first and then waits on the other board leaves little time for a
+  rescue. The model does not see this.
+
+`src/clock.rs` holds the clocks and timing decisions as pure functions.
+
 ## Search (`src/search.rs`)
 
 **Team minimax.** Team 1 maximises and team 2 minimises. It is not negamax, because consecutive plies

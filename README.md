@@ -13,13 +13,18 @@ The engine searches both boards as **one game with a fixed turn order**. By defa
 A-White, B-White, A-Black, B-Black, repeating. Team 1 is A-White and B-Black; team 2 is B-White and
 A-Black. One engine plays both seats of a team.
 
-This leaves out the real-time side of bughouse:
+This leaves out the real-time side of bughouse, which the second mode below partly restores:
 - **Clocks:** there are none, so there is no time pressure and no flagging.
 - **Sitting:** a player cannot wait for a piece. A checkmate ends the game even if the partner could
   have supplied a blocking piece a moment later.
 - **Partner talk:** not needed, because one search decides for both seats.
 
-Treat it as an analysis engine for a simplified game, not as a bot for live bughouse servers.
+**Delay mode** models a simple clock: a fixed time per move (say 10 seconds) that resets every turn, with
+nothing banked. Teams then alternate turns, and a turn is one move on each board in either order. A
+checkmated player may wait for a blocking piece until their time runs out. Choose it in the browser UI, or
+with the UCI option `Timing`. See [M-02](docs/experiments/M-02-delay-timing.md).
+
+Treat it as an analysis engine for these simplified games, not as a bot for live bughouse servers.
 
 ## Build and run
 
@@ -41,8 +46,12 @@ own CPU (`target-cpu=native` in `.cargo/config.toml`), so binaries may not run o
 cargo run --release --bin ui
 ```
 
-Open http://localhost:8080. You play one whole team. The engine thinks without a limit and plays when
-you press "Move now". To choose the port, threads and hash size in MB:
+Open http://localhost:8080. You play one whole team, in one of two formats:
+- **Untimed:** fixed turn order. The engine thinks without a limit and plays when you press "Move now".
+- **Delay:** choose the seconds per move (default 10) and press "Start the clocks". You may move on either
+  board whenever it is your turn there. If your time runs out, you lose.
+
+To choose the port, threads and hash size in MB:
 `cargo run --release --bin ui -- 8080 4 64`.
 
 ### UCI
@@ -60,7 +69,8 @@ go depth 64 movetime 2000
 - Moves are listed in turn order across both boards. Drops look like `N@f3`.
 - Positions are two crazyhouse FENs: `position fen <fenA> | <fenB> [moves ...]`.
 - Scores are from the point of view of the team to move.
-- Options: `Threads`, `Hash` (MB), `SeatOrder` (`sym`, `skew`, `mix`) and `SearchOptions`, a
+- With `Timing` set to `delay`, moves name their board: `A:e2e4`, `B:N@f3`.
+- Options: `Threads`, `Hash` (MB), `Timing` (`sym`, `skew`, `mix`, `delay`) and `SearchOptions`, a
   comma-separated list for experiments.
 - **`go` stops at depth 3 unless you give a depth**, even with `movetime`. Use `go depth 64 movetime N`
   or `go infinite`.
@@ -86,7 +96,8 @@ machine, run `target/release/bench detail bench/positions10.txt 7 1`. Four threa
 
 ## Limitations
 
-- The fixed turn order, as described above.
+- The fixed turn order, or the simple clock of delay mode. Banked time is not supported.
+- Delay mode has not been tested for strength.
 - `go` ignores clock times (`wtime`, `btime`).
 - There are no draws by repetition or by the fifty-move rule. The match tools cap game length instead.
 - The evaluation is hand-written. There is no neural network and no opening book.
