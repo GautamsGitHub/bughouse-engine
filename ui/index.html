@@ -26,6 +26,11 @@
   .player { display: flex; justify-content: space-between; align-items: center; height: 24px; padding: 0 4px; }
   .player .name { color: var(--bright); font-weight: 600; }
   .player .tag { font-size: 12px; color: var(--muted); }
+  .player .note { margin-left: 8px; font-size: 12px; color: var(--warn); font-weight: 400; }
+  .clock { padding: 0 8px; border-radius: 3px; background: var(--panel2); color: var(--bright); font-size: 17px; line-height: 24px;
+           font-weight: 700; font-variant-numeric: tabular-nums; min-width: 56px; text-align: center; }
+  .clock.run { background: var(--good); color: #fff; }
+  .clock.run.low { background: var(--bad); }
   .player.turn .name::before { content: "●"; color: var(--good); margin-right: 6px; }
   .pocket { display: flex; gap: 2px; height: calc(var(--sq) * .9); background: var(--panel); border-radius: 3px; padding: 0 4px; }
   .pocket .slot { position: relative; width: calc(var(--sq) * .9); height: 100%; }
@@ -68,7 +73,9 @@
   button:disabled { opacity: .4; cursor: default; }
   button.primary { background: var(--good); border-color: #4d7a1b; font-size: 17px; font-weight: 700; width: 100%; padding: 11px; }
   button.primary:hover:not(:disabled) { background: #70ad2a; }
-  .row { display: flex; gap: 6px; flex-wrap: wrap; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .row + .row { margin-top: 8px; }
+  input[type=number] { width: 58px; background: var(--panel2); color: var(--bright); border: 1px solid #444; border-radius: 3px; padding: 4px 6px; font: inherit; }
   .meter { height: 12px; background: var(--panel2); border-radius: 6px; overflow: hidden; margin: 6px 0 4px; }
   .meter > div { height: 100%; transition: width .3s, background .3s; }
   .stablabel { display: flex; justify-content: space-between; font-size: 13px; }
@@ -107,19 +114,24 @@
     <div class="card">
       <div class="status" id="status"></div>
       <div class="msg" id="msg"></div>
+      <button class="primary" id="startbtn" style="display:none">Start the clocks</button>
+      <button id="pausebtn" style="display:none">Pause</button>
     </div>
     <div class="card" id="enginecard">
       <h2>Engine</h2>
-      <div id="engineidle" class="hint">The engine thinks on its turn and moves when you click.</div>
+      <div id="engineidle" class="hint"></div>
       <div id="enginebusy" style="display:none">
+        <div class="hint" id="enginenote"></div>
+        <div id="stability">
         <div class="stablabel"><span>Stability: <b id="stablabel">–</b></span><span id="stabval"></span></div>
         <div class="meter"><div id="meterbar"></div></div>
         <div class="hint" id="stabexplain"></div>
+        </div>
         <div class="kv">
           <span>Best move</span><span id="kbest">–</span>
           <span>Eval (yours)</span><span id="keval">–</span>
           <span>Depth</span><span id="kdepth">–</span>
-          <span>Thinking</span><span id="ktime">–</span>
+          <span id="kstatus">Thinking</span><span id="ktime">–</span>
           <span>Next depth</span><span id="knext">–</span>
         </div>
         <div style="margin-top:10px"><button class="primary" id="gobtn">Move now <small>(space)</small></button></div>
@@ -132,6 +144,11 @@
     </div>
     <div class="card">
       <h2>Game</h2>
+      <div class="row">
+        <label><input type="radio" name="format" value="fixed" checked> Fixed order, no clock</label>
+        <label><input type="radio" name="format" value="delay"> Delay</label>
+        <label><input type="number" id="seconds" min="1" max="600" value="10"> s per move</label>
+      </div>
       <div class="row">
         <button id="undo">Take back</button>
         <button id="new1">New: A-White + B-Black</button>
@@ -152,15 +169,18 @@ const teamOf = (b, c) => ((b === 0 && c === "white") || (b === 1 && c === "black
 
 let S = null;          // last server state
 let sel = null;        // {board, from} or {board, drop: role}
-let pendingPromo = null;
-let busy = false;
+let receivedAt = 0;     // when S arrived, to run the clocks between polls
+let requests = 0, applied = 0, open = 0;
 
 async function api(path) {
-  busy = true;
+  const id = ++requests;
+  open++;
   try {
     const r = await fetch(path, { cache: "no-store" });
-    S = await r.json();
-  } finally { busy = false; }
+    const next = await r.json();
+    if (id < applied) return;   // overtaken by a newer reply
+    applied = id; S = next; receivedAt = performance.now();
+  } finally { open--; }
   render();
 }
 
@@ -192,7 +212,8 @@ function parseFen(fen) {
 const myColor = b => (S.team === 1) === (b === 0) ? "white" : "black";
 const other = c => c === "white" ? "black" : "white";
 
-function legalOn(board) { return (S.userTurn && S.toMove.board === board) ? S.legal : []; }
+const legalOn = board => S.boards[board].legal;   // empty unless you may move there
+const stopped = () => S.delay && !S.delay.running;
 function targetsFor(s) {
   if (!s) return new Set();
   const L = legalOn(s.board), out = new Set();
@@ -206,51 +227,90 @@ function targetsFor(s) {
 function el(tag, cls, html) { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; }
 function pieceEl(role, color) { return el("piece", ROLE[role] + " " + color); }
 
+const drawn = [null, null];
 function render() {
   if (!S) return;
-  const seatIdx = seats().findIndex(([b, c]) => b === S.toMove.board && c === S.toMove.color);
-  // Fixed order strip.
+  // Order strip. Under Delay two seats are on move at once.
   const order = document.getElementById("order"); order.innerHTML = "";
   seats().forEach(([b, c], i) => {
     const you = teamOf(b, c) === S.team;
-    const chip = el("span", "chip " + (you ? "you" : "eng") + (i === seatIdx && !S.result ? " now" : ""),
+    const chip = el("span", "chip " + (you ? "you" : "eng") + (S.boards[b].onMove && S.boards[b].color === c ? " now" : ""),
       `${"AB"[b]}-${c === "white" ? "White" : "Black"} · ${you ? "You" : "Engine"}`);
     order.appendChild(chip);
   });
   document.getElementById("teamline").textContent =
     `You: ${S.team === 1 ? "A-White + B-Black" : "B-White + A-Black"}`;
 
-  for (const b of [0, 1]) renderBoard(b);
+  // Redraw a board only when it changed, so polling does not disturb a click or drag.
+  for (const b of [0, 1]) {
+    const key = JSON.stringify([S.team, !!S.delay, { ...S.boards[b], left: 0 }, sel && sel.board === b ? sel : null]);
+    if (drawn[b] !== key) { drawn[b] = key; renderBoard(b); }
+  }
+  renderClocks();
 
   // Status.
   const st = document.getElementById("status");
   if (S.result) st.innerHTML = `<span class="result">${S.result}</span>`;
-  else if (S.userTurn) st.textContent = `Your move on board ${"AB"[S.toMove.board]} (${S.toMove.color}). Take your time.`;
-  else st.textContent = `Engine to move on board ${"AB"[S.toMove.board]} (${S.toMove.color}).`;
+  else if (S.delay) st.textContent = delayStatus();
+  else {
+    const b = S.boards[0].onMove ? 0 : 1, { color } = S.boards[b];
+    st.textContent = color === myColor(b) ? `Your move on board ${"AB"[b]} (${color}). Take your time.`
+      : `Engine to move on board ${"AB"[b]} (${color}).`;
+  }
+  const start = document.getElementById("startbtn");
+  start.style.display = stopped() && !S.result ? "" : "none";
+  start.textContent = S.delay && S.delay.started ? "Resume" : "Start the clocks";
+  document.getElementById("pausebtn").style.display = S.delay && S.delay.running && !S.result ? "" : "none";
+  document.getElementById("undo").disabled = !!S.delay;
   document.getElementById("msg").textContent = S.message || "";
 
   renderEngine();
   renderMoves();
 }
 
+function delayStatus() {
+  if (stopped()) return S.delay.started ? "Paused." : `${S.delay.seconds} seconds per move, on both boards at once.`;
+  const mine = [0, 1].filter(b => S.boards[b].color === myColor(b));
+  const free = mine.filter(b => !S.boards[b].stuck).map(b => "AB"[b]);
+  if (free.length) return `Your move on ${free.length > 1 ? "both boards" : "board " + free[0]}.`;
+  return mine.length ? "Waiting for a piece to block." : "Engine to move on both boards.";
+}
+
+// The server owns the time; between polls the page counts down from the last reply.
+function renderClocks() {
+  if (!S || !S.delay) return;
+  for (const b of [0, 1]) {
+    const run = S.delay.running && !S.result;
+    const left = Math.max(0, S.boards[b].left - (run ? performance.now() - receivedAt : 0));
+    for (const e of document.querySelectorAll(`#col${b} .clock`)) {
+      const on = e.dataset.color === S.boards[b].color;
+      e.textContent = ((on ? left : S.delay.seconds * 1000) / 1000).toFixed(1);
+      e.className = "clock" + (on && run ? " run" + (left < Math.min(3000, S.delay.seconds * 300) ? " low" : "") : "");
+    }
+  }
+}
+
 function renderBoard(b) {
   const col = document.getElementById("col" + b); col.innerHTML = "";
   const me = myColor(b), opp = other(me);
   const { pieces, pockets } = parseFen(S.boards[b].fen);
-  const active = !S.result && S.toMove.board === b;
+  const active = S.boards[b].onMove;
   col.className = "boardcol" + (active ? " active" : " idle");
 
   const player = (color) => {
     const you = color === me;
-    const turn = active && S.toMove.color === color;
+    const turn = active && S.boards[b].color === color;
     const p = el("div", "player" + (turn ? " turn" : ""));
-    p.appendChild(el("span", "name", you ? "You" : "Engine"));
+    const name = el("span", "name", you ? "You" : "Engine");
+    if (turn && S.boards[b].stuck) name.appendChild(el("span", "note", S.boards[b].check ? "Waiting for a piece to block" : "Waiting for a piece"));
+    p.appendChild(name);
     p.appendChild(el("span", "tag", `Board ${"AB"[b]} · ${color}`));
+    if (S.delay) { const c = el("span", "clock"); c.dataset.color = color; p.appendChild(c); }
     return p;
   };
   const pocket = (color) => {
     const div = el("div", "pocket cg-wrap");
-    const usable = color === me && active && S.userTurn;
+    const usable = color === me && legalOn(b).length > 0;
     for (const r of POCKET_ORDER) {
       const n = pockets[color][r] || 0;
       const slot = el("div", "slot" + (n ? "" : " empty") + (usable && n ? " usable" : "") +
@@ -282,7 +342,7 @@ function renderBoard(b) {
     if (lastSq.includes(sq)) cls += " last";
     if (sel && sel.board === b && sel.from === sq) cls += " sel";
     if (targets.has(sq)) cls += " target" + (p ? " occ" : "");
-    if (p && p.role === "k" && S.boards[b].check && p.color === S.boards[b].fen.split(" ")[1].replace("w", "white").replace("b", "black")) cls += " check";
+    if (p && p.role === "k" && S.boards[b].check && p.color === S.boards[b].color) cls += " check";
     const mine = p && p.color === me && myMoves.some(m => m.slice(0, 2) === sq);
     if (mine) cls += " mine";
     const d = el("div", cls); d.dataset.sq = sq; d.dataset.board = b;
@@ -337,16 +397,16 @@ function tryMove(s, to) {
   if (s.drop) cands = L.filter(m => m[1] === "@" && m[0].toLowerCase() === s.drop && m.slice(2, 4) === to);
   else cands = L.filter(m => m[1] !== "@" && m.slice(0, 2) === s.from && m.slice(2, 4) === to);
   sel = null;
-  if (cands.length === 1) return api("/move?uci=" + encodeURIComponent(cands[0]));
-  if (cands.length > 1) return askPromo(cands, myColor(s.board));
+  if (cands.length === 1) return api(`/move?board=${s.board}&uci=` + encodeURIComponent(cands[0]));
+  if (cands.length > 1) return askPromo(cands, s.board);
   render();
 }
-function askPromo(cands, color) {
+function askPromo(cands, board) {
   const box = document.getElementById("promoopts"); box.innerHTML = "";
   for (const r of ["q", "n", "r", "b"]) {
     const m = cands.find(c => c[4] === r); if (!m) continue;
-    const o = el("div", "opt"); o.appendChild(pieceEl(r, color));
-    o.onclick = () => { document.getElementById("promo").classList.remove("show"); api("/move?uci=" + encodeURIComponent(m)); };
+    const o = el("div", "opt"); o.appendChild(pieceEl(r, myColor(board)));
+    o.onclick = () => { document.getElementById("promo").classList.remove("show"); api(`/move?board=${board}&uci=` + encodeURIComponent(m)); };
     box.appendChild(o);
   }
   document.getElementById("promo").classList.add("show");
@@ -358,15 +418,25 @@ document.getElementById("promo").addEventListener("click", e => {
 // ---- engine panel ----
 function fmtMs(ms) { return ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(ms < 10000 ? 1 : 0) + " s"; }
 function fmtNodes(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(0) + "k" : n; }
+// Under Delay the best move may be on either board.
+const moveText = d => (S.delay && d.board !== null ? "AB"[d.board] + " " : "") + (d.san || "–");
+const ENGINE_IDLE = "The engine thinks on its turn and moves when you click.";
+const ENGINE_STATUS = { thinking: "Thinking", holding: "Waiting", stuck: "Waiting", pondering: "Pondering" };
+const ENGINE_NOTE = { holding: "Waiting for your move before playing.", stuck: "Waiting for a piece to block.",
+                      pondering: "Thinking on your time." };
 function renderEngine() {
   const E = S.engine, busyEl = document.getElementById("enginebusy");
-  const on = E.thinking && !S.result;
+  const on = E.status !== "idle";
   busyEl.style.display = on ? "" : "none";
   document.getElementById("engineidle").style.display = on ? "none" : "";
-  document.getElementById("gobtn").disabled = !on;
+  document.getElementById("engineidle").textContent = !S.delay ? ENGINE_IDLE : S.result ? "" : "The engine manages its own time.";
+  document.getElementById("gobtn").disabled = !E.canMove;
   if (!on) return;
   const H = E.history, last = H[H.length - 1], st = E.stability;
   const color = st.label === "stable" ? "var(--good)" : st.label === "settling" ? "var(--warn)" : "var(--bad)";
+  document.getElementById("stability").style.display = E.status === "thinking" ? "" : "none";
+  document.getElementById("kstatus").textContent = ENGINE_STATUS[E.status];
+  document.getElementById("enginenote").textContent = ENGINE_NOTE[E.status] || "";
   document.getElementById("stablabel").textContent = st.label;
   document.getElementById("stablabel").style.color = color;
   document.getElementById("stabval").textContent = st.value + "/100";
@@ -374,7 +444,7 @@ function renderEngine() {
   document.getElementById("stabexplain").textContent = last
     ? `Same best move for ${st.streak} depth${st.streak === 1 ? "" : "s"}; eval moved ${(st.swing / 100).toFixed(2)} over the last 3.`
     : "Waiting for the first depth…";
-  document.getElementById("kbest").textContent = last ? last.san : "–";
+  document.getElementById("kbest").textContent = last ? moveText(last) : "–";
   document.getElementById("keval").textContent = last ? last.score : "–";
   document.getElementById("kdepth").textContent = last ? `${last.depth} (sel ${last.seldepth})` : "–";
   document.getElementById("ktime").textContent = fmtMs(E.elapsedMs);
@@ -388,7 +458,7 @@ function renderEngine() {
   [...H].reverse().forEach((d, i, arr) => {
     const prev = arr[i + 1];
     const tr = el("tr");
-    tr.innerHTML = `<td>${d.depth}</td><td class="${prev && prev.best !== d.best ? "changed" : ""}">${d.san}</td><td>${d.score}</td><td>${fmtMs(d.ms)}</td><td>${fmtNodes(d.nodes)}</td>`;
+    tr.innerHTML = `<td>${d.depth}</td><td class="${prev && prev.best !== d.best ? "changed" : ""}">${moveText(d)}</td><td>${d.score}</td><td>${fmtMs(d.ms)}</td><td>${fmtNodes(d.nodes)}</td>`;
     tb.appendChild(tr);
   });
 }
@@ -399,8 +469,7 @@ function renderMoves() {
     const row = el("div", "cyc"); row.appendChild(el("span", "n", (i / 4 + 1) + "."));
     for (let j = i; j < i + 4; j++) {
       const m = S.log[j]; if (!m) { row.appendChild(el("span")); continue; }
-      const [b, c] = seats()[j % 4];
-      row.appendChild(el("span", "m" + (teamOf(b, c) === S.team ? " you" : ""), `<small>${m.seat}</small>${m.san}`));
+      row.appendChild(el("span", "m" + (m.you ? " you" : ""), `<small>${m.seat}</small>${m.san}`));
     }
     box.appendChild(row);
   }
@@ -409,16 +478,38 @@ function renderMoves() {
 
 document.getElementById("gobtn").onclick = () => api("/go");
 document.getElementById("undo").onclick = () => { sel = null; api("/undo"); };
-document.getElementById("new1").onclick = () => { if (confirm("Start a new game as A-White + B-Black?")) { sel = null; api("/new?team=1"); } };
-document.getElementById("new2").onclick = () => { if (confirm("Start a new game as B-White + A-Black?")) { sel = null; api("/new?team=2"); } };
+function newGame(team) {
+  const delay = document.querySelector("input[name=format]:checked").value === "delay";
+  const seconds = Math.min(600, Math.max(1, Math.round(+document.getElementById("seconds").value) || 10));
+  const seatsText = team === 1 ? "A-White + B-Black" : "B-White + A-Black";
+  if (!confirm(`Start a new game as ${seatsText}${delay ? `, ${seconds} seconds per move` : ", no clock"}?`)) return;
+  sel = null; api(`/new?team=${team}` + (delay ? `&delay=${seconds}` : ""));
+}
+document.getElementById("new1").onclick = () => newGame(1);
+document.getElementById("new2").onclick = () => newGame(2);
+document.getElementById("startbtn").onclick = () => api("/start");
+document.getElementById("pausebtn").onclick = () => api("/pause");
 window.addEventListener("keydown", e => {
-  if (e.code === "Space" && S && S.engine.thinking && !S.result) { e.preventDefault(); api("/go"); }
+  if (e.code === "Space" && S && S.engine.canMove && e.target.type !== "number") { e.preventDefault(); api("/go"); }
   if (e.code === "Escape") { sel = null; render(); }
 });
 
-// Poll while the engine is thinking (cheap: one small JSON per 400 ms).
-setInterval(() => { if (!busy && !drag && S && S.engine.thinking && !S.result) api("/state"); }, 400);
-api("/state");
+// Poll while something can change without a click: the engine is on move or clocks are running.
+let nextPoll = 0;
+setInterval(() => {
+  renderClocks();
+  if (!S || S.result || open || performance.now() < nextPoll) return;
+  const running = S.delay && S.delay.running;
+  if (!running && S.engine.status === "idle") return;
+  nextPoll = performance.now() + (running ? 200 : 400);
+  api("/state");
+}, 50);
+// After a reload, offer the format of the running game again.
+api("/state").then(() => {
+  if (!S.delay) return;
+  document.querySelector("input[name=format][value=delay]").checked = true;
+  document.getElementById("seconds").value = S.delay.seconds;
+});
 </script>
 </body>
 </html>
