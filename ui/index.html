@@ -169,7 +169,6 @@ const teamOf = (b, c) => ((b === 0 && c === "white") || (b === 1 && c === "black
 
 let S = null;          // last server state
 let sel = null;        // {board, from} or {board, drop: role}
-let pendingPromo = null;
 let receivedAt = 0;     // when S arrived, to run the clocks between polls
 let requests = 0, applied = 0, open = 0;
 
@@ -505,7 +504,12 @@ setInterval(() => {
   nextPoll = performance.now() + (running ? 200 : 400);
   api("/state");
 }, 50);
-api("/state");
+// After a reload, offer the format of the running game again.
+api("/state").then(() => {
+  if (!S.delay) return;
+  document.querySelector("input[name=format][value=delay]").checked = true;
+  document.getElementById("seconds").value = S.delay.seconds;
+});
 </script>
 </body>
 </html>
