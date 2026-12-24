@@ -15,6 +15,11 @@
 //! `QMode::Pass` refines this for handovers between boards; the old capture-only search without
 //! stand-pat (`QMode::Forced`) is kept for comparison.
 //!
+//! Under `Timing::Delay` the search follows the `sym` order (board B first in each turn) and adds
+//! swaps: board A's capture first, so that B can drop the captured piece. Their children allow
+//! only that drop (`Game::fed`), because every other pair of moves is reached in the usual order
+//! as well. See `Timing` and `Game::swap_moves`.
+//!
 //! There is deliberately no null-move or futility pruning: passing is not free in bughouse (the
 //! partner board keeps moving and pockets fill up), and quiet moves can change material through
 //! drops and handovers. Selectivity comes from graded LMR and late-move pruning of quiet
@@ -30,7 +35,7 @@ use std::time::Instant;
 use shakmaty::variant::Crazyhouse;
 use shakmaty::{Move, MoveList, Position, Role};
 
-use crate::game::{Game, MATE};
+use crate::game::{Game, Timing, MATE};
 
 const INF: i32 = 1_000_000_000;
 const MAX_PLY: i32 = 200;
@@ -477,6 +482,16 @@ pub fn encode_move(m: &Move) -> u16 {
     }
 }
 
+/// `encode_move` for a swap (board A's move at a node where board B's seat is to move), so that it
+/// cannot be confused with a move on B: the unused kind 1 marks a plain capture. Other swaps are
+/// rare and get 0, which stands for no move.
+fn encode_swap(m: &Move) -> u16 {
+    match m {
+        Move::Normal { capture: Some(_), promotion: None, .. } => encode_move(m) | (1 << 12),
+        _ => 0,
+    }
+}
+
 fn score_to_tt(score: i32, ply: i32) -> i32 {
     if score >= MATE - MAX_PLY {
         score + ply
@@ -508,7 +523,7 @@ pub struct Heuristics {
     killers: Vec<[u16; 2]>,
     /// One capture killer per ply for quiescence.
     qkillers: Vec<u16>,
-    /// Indexed by phase (seat), piece kind (6 board roles then 6 drop roles) and target square.
+    /// Indexed by seat (`Game::seat_index`), piece kind (6 board roles then 6 drop roles) and target square.
     history: Vec<i32>,
     /// `check_ext`: plies of check extension used on the line to each ply. Written by the parent
     /// before each child, so it needs no undo (the root's children stay at 0).
@@ -529,15 +544,15 @@ impl Heuristics {
         }
     }
 
-    fn history_index(phase: u8, m: &Move) -> usize {
+    fn history_index(seat: usize, m: &Move) -> usize {
         let kind = match m {
             Move::Put { role, .. } => 6 + *role as usize - 1,
             _ => m.role() as usize - 1,
         };
-        (phase as usize * 12 + kind) * 64 + m.to() as usize
+        (seat * 12 + kind) * 64 + m.to() as usize
     }
 
-    fn reward(&mut self, phase: u8, m: &Move, depth: u32, ply: i32, opts: &Options) {
+    fn reward(&mut self, seat: usize, m: &Move, depth: u32, ply: i32, opts: &Options) {
         if opts.killers {
             let code = encode_move(m);
             let k = &mut self.killers[ply as usize];
@@ -548,17 +563,17 @@ impl Heuristics {
         }
         if opts.history {
             let bonus = (depth * depth).min(400) as i32;
-            self.update_history(phase, m, bonus);
+            self.update_history(seat, m, bonus);
         }
     }
 
-    fn penalise(&mut self, phase: u8, m: &Move, depth: u32) {
+    fn penalise(&mut self, seat: usize, m: &Move, depth: u32) {
         let bonus = (depth * depth).min(400) as i32;
-        self.update_history(phase, m, -bonus);
+        self.update_history(seat, m, -bonus);
     }
 
-    fn update_history(&mut self, phase: u8, m: &Move, bonus: i32) {
-        let h = &mut self.history[Self::history_index(phase, m)];
+    fn update_history(&mut self, seat: usize, m: &Move, bonus: i32) {
+        let h = &mut self.history[Self::history_index(seat, m)];
         *h += bonus - *h * bonus.abs() / HISTORY_MAX;
     }
 
@@ -612,6 +627,9 @@ impl Ctx<'_> {
 #[derive(Debug, Clone)]
 pub struct SearchResult {
     pub best: Option<Move>,
+    /// The board `best` is played on. Under Delay it can be board A although board B's seat is
+    /// the one to move (a swap).
+    pub best_board: usize,
     /// Team 1's point of view.
     pub score: i32,
     pub depth: u32,
@@ -693,13 +711,17 @@ fn sort_moves_by_key(moves: &mut MoveList, mut key: impl FnMut(&Move) -> i32) {
 
 /// Captures first, ordered by victim value. Drops last. Used at the root and when no heuristics
 /// apply.
-fn order(moves: &mut MoveList) {
-    sort_moves_by_key(moves, |m| match m {
+fn plain_key(m: &Move) -> i32 {
+    match m {
         Move::Normal { capture: Some(role), .. } => -victim_value(*role),
         Move::EnPassant { .. } => -1,
         Move::Put { .. } => 1,
         _ => 0,
-    });
+    }
+}
+
+fn order(moves: &mut MoveList) {
+    sort_moves_by_key(moves, plain_key);
 }
 
 /// Captures by victim value, then cheaper attacker first (MVV-LVA). Quiescence order.
@@ -754,16 +776,10 @@ fn graded_reduction(depth: u32, index: usize, div: f64) -> i32 {
     (LMR_BASE + (depth as f64).ln() * (index as f64).ln() / div) as i32
 }
 
-/// Plies from `child` until the seat `(board, colour)` is to move (0 if it is).
-fn plies_until(child: &Game, board: usize, color: shakmaty::Color) -> u32 {
-    let seats = child.order.seats();
-    (0..4).find(|k| seats[(child.phase as usize + k) % 4] == (board, color)).unwrap_or(0) as u32
-}
-
 /// Higher sorts first: TT move, captures by victim (then cheaper attacker), queen promotions,
 /// killers, then quiet moves and drops by history. Without history, quiet board moves come before
 /// drops as in the plain order.
-fn order_full(moves: &mut MoveList, tt_move: u16, phase: u8, ply: i32, pos: &Crazyhouse, ctx: &Ctx) {
+fn order_full(moves: &mut MoveList, tt_move: u16, seat: usize, ply: i32, pos: &Crazyhouse, ctx: &Ctx) {
     let killers = if ctx.opts.killers { ctx.heur.killers[ply as usize] } else { [0, 0] };
     let use_history = ctx.opts.history;
     let check_order = ctx.opts.check_order;
@@ -783,7 +799,7 @@ fn order_full(moves: &mut MoveList, tt_move: u16, phase: u8, ply: i32, pos: &Cra
                 _ if code == killers[1] => SCORE_KILLER,
                 _ => {
                     let h = if use_history {
-                        ctx.heur.history[Heuristics::history_index(phase, m)]
+                        ctx.heur.history[Heuristics::history_index(seat, m)]
                     } else {
                         0
                     };
@@ -814,6 +830,15 @@ fn alphabeta(
         return Ok(terminal_score(result, ply));
     }
     if depth == 0 {
+        // The restriction after a swap only avoids repeats in the main search.
+        let mut unrestricted;
+        let game = if game.fed.is_some() {
+            unrestricted = game.clone();
+            unrestricted.fed = None;
+            &unrestricted
+        } else {
+            game
+        };
         return if ctx.opts.qmode == QMode::Forced {
             quiescence(game, alpha, beta, ply, 0, ctx)
         } else {
@@ -841,27 +866,46 @@ fn alphabeta(
     }
 
     let mut moves = game.legal_moves();
+    let seat = game.seat_index();
+    let (mover_board, _) = game.seat_to_move();
+    let pos = &game.boards[mover_board];
+    order_full(&mut moves, tt_move, seat, ply, pos, ctx);
+    // Delay: swaps go after the captures, or first if the table move is one. At depth 1 the drop
+    // they are for would not be searched, so they matter only if board B needs help.
+    let mut swap_first = false;
+    let mut swap_range = 0..0;
+    if game.may_swap() && (depth > 1 || pos.is_check() || game.is_stuck(mover_board)) {
+        let mut swaps = game.swap_moves();
+        order_captures(&mut swaps);
+        if tt_move != 0 {
+            if let Some(at) = swaps.iter().position(|m| encode_swap(m) == tt_move) {
+                moves.insert(0, swaps.remove(at));
+                swap_first = true;
+            }
+        }
+        let at = moves.iter().take_while(|m| !is_quiet(m) || encode_move(m) == tt_move).count();
+        swap_range = at..at + swaps.len();
+        for (k, m) in swaps.into_iter().enumerate() {
+            moves.insert(at + k, m);
+        }
+    }
     if moves.is_empty() {
         return Ok(ctx.static_eval(game));
     }
-    let phase = game.phase;
-    let (mover_board, mover_color) = game.seat_to_move();
-    let pos = &game.boards[mover_board];
-    order_full(&mut moves, tt_move, phase, ply, pos, ctx);
 
     let (alpha0, beta0) = (alpha, beta);
     let maximise = game.team_to_move() == 1;
     let mut best = if maximise { -INF } else { INF };
-    let mut best_move: Option<Move> = None;
+    let mut best_move = 0u16;
     let killers = if ctx.opts.killers { ctx.heur.killers[ply as usize] } else { [0, 0] };
     let in_check = pos.is_check();
     let ext_so_far = ctx.heur.ext_line[ply as usize];
     // Second node of a same-team pair: the previous seat in the order is on this mover's team.
-    let pair2 = ctx.opts.pair && ply > 0 && !in_check && {
-        let (pb, pc) = game.order.seats()[(phase as usize + 3) % 4];
-        crate::game::team_of(pb, pc) == game.team_to_move()
-            && (!ctx.opts.pair_quiet || ctx.heur.quiet_line[ply as usize])
-    };
+    let pair2 = ctx.opts.pair
+        && ply > 0
+        && !in_check
+        && game.second_of_pair()
+        && (!ctx.opts.pair_quiet || ctx.heur.quiet_line[ply as usize]);
     let lmp_limit = if (depth as usize) < 4 {
         let p = ctx.opts.pair_lmp[depth as usize];
         if pair2 && p != 0 { p } else { ctx.opts.lmp_count[depth as usize] }
@@ -889,16 +933,21 @@ fn alphabeta(
         if maximise { static_score + margin <= alpha } else { static_score - margin >= beta }
     };
     let futile_score = if maximise { static_score + ctx.opts.fut_margin[depth.min(2) as usize] } else { static_score - ctx.opts.fut_margin[depth.min(2) as usize] };
+    let mut swaps_seen = 0;
     for (i, m) in moves.iter().enumerate() {
-        let code = encode_move(m);
-        let quiet = is_quiet(m) && code != tt_move;
-        let checks = gives_check(pos, m);
+        let swap = swap_first && i == 0 || swap_range.contains(&i);
+        let (board, code) = if swap { (0, encode_swap(m)) } else { (mover_board, encode_move(m)) };
+        // Swaps are never reduced or pruned, and do not count towards the limits for other moves.
+        let index = i - swaps_seen;
+        swaps_seen += usize::from(swap);
+        let quiet = !swap && is_quiet(m) && code != tt_move;
+        let checks = gives_check(&game.boards[board], m);
         let killer = code == killers[0] || code == killers[1];
         // Late-move pruning (optional): near the leaves, skip late quiet moves that do not give
         // check. Moves before the threshold have been searched, so `best` is already set.
         if ctx.opts.lmp
             && lmp_limit != 0
-            && i >= lmp_limit as usize
+            && index >= lmp_limit as usize
             && quiet
             && !checks
             && !killer
@@ -913,13 +962,13 @@ fn alphabeta(
             }
             continue;
         }
-        let child = game.push(*m);
-        debug_assert_eq!(checks, child.boards[mover_board].is_check(), "gives_check {m:?}");
+        let child = if swap { game.push_swap(*m) } else { game.push(*m) };
+        debug_assert_eq!(checks, child.boards[board].is_check(), "gives_check {m:?}");
         // Check extension (optional): search the child deep enough that the checked seat's reply
         // is in the main search rather than at a stand-pat node, within a per-line budget.
         let mut ext = 0;
         if ctx.opts.check_ext && checks {
-            let want = plies_until(&child, mover_board, !mover_color) + 1;
+            let want = child.plies_until(board, child.boards[board].turn()) + 1;
             if want > depth - 1 {
                 ext = (want - (depth - 1)).min(MAX_CHECK_EXT.saturating_sub(ext_so_far));
             }
@@ -932,13 +981,13 @@ fn alphabeta(
         // Late move reduction (optional): a late quiet move that does not give check is first
         // searched shallower with a null window, and searched in full only if it beats the
         // bound. Flat: one ply. Graded (`lmr_grade`): more for later moves at greater depth.
-        let reduction = if ctx.opts.lmr && depth >= 3 && i >= LMR_MIN_INDEX && quiet && !checks {
+        let reduction = if ctx.opts.lmr && depth >= 3 && index >= LMR_MIN_INDEX && quiet && !checks {
             if ctx.opts.lmr_grade {
-                let mut r = graded_reduction(depth, i, f64::from(ctx.opts.lmr_div) / 100.0);
+                let mut r = graded_reduction(depth, index, f64::from(ctx.opts.lmr_div) / 100.0);
                 if killer {
                     r -= 1;
                 }
-                if ctx.opts.history && ctx.heur.history[Heuristics::history_index(phase, m)] > LMR_GOOD_HISTORY {
+                if ctx.opts.history && ctx.heur.history[Heuristics::history_index(seat, m)] > LMR_GOOD_HISTORY {
                     r -= 1;
                 }
                 if pair2 {
@@ -964,7 +1013,7 @@ fn alphabeta(
                 // an upper bound on what was seen.
                 if if maximise { s > best } else { s < best } {
                     best = s;
-                    best_move = Some(*m);
+                    best_move = code;
                 }
                 continue;
             }
@@ -992,7 +1041,7 @@ fn alphabeta(
         let improved = if maximise { score > best } else { score < best };
         if improved {
             best = score;
-            best_move = Some(*m);
+            best_move = code;
         }
         if maximise {
             alpha = alpha.max(best);
@@ -1000,11 +1049,11 @@ fn alphabeta(
             beta = beta.min(best);
         }
         if alpha >= beta {
-            if is_quiet(m) && (ctx.opts.killers || ctx.opts.history) {
-                ctx.heur.reward(phase, m, depth, ply, &ctx.opts);
+            if is_quiet(m) && !swap && (ctx.opts.killers || ctx.opts.history) {
+                ctx.heur.reward(seat, m, depth, ply, &ctx.opts);
                 if ctx.opts.history {
                     for q in moves[..i].iter().filter(|q| is_quiet(q)) {
-                        ctx.heur.penalise(phase, q, depth);
+                        ctx.heur.penalise(seat, q, depth);
                     }
                 }
             }
@@ -1026,7 +1075,7 @@ fn alphabeta(
         let mv = if bound == Bound::Upper && maximise || bound == Bound::Lower && !maximise {
             0
         } else {
-            best_move.as_ref().map_or(0, encode_move)
+            best_move
         };
         ctx.tt.store(
             hash,
@@ -1107,8 +1156,15 @@ fn quiescence_sp(
     if qply >= QS_PLIES {
         return Ok(ctx.static_eval(game));
     }
-    let maximise = game.team_to_move() == 1;
-    let (idx, _) = game.seat_to_move();
+    let mut pending = pending;
+    if game.timing == Timing::Delay && (game.is_stuck(0) || game.is_stuck(1)) {
+        if game.may_swap() {
+            return quiescence_stuck(game, alpha, beta, ply, qply, pending, ctx);
+        }
+        // The opponent on the other board has no move and may be mated: like a board that owes a
+        // reply, it must get its turn before anyone stands pat.
+        pending |= 1 << (1 - game.seat_to_move().0);
+    }
     // `qtt`: only where the node's value depends on the position alone (no pending replies, not
     // the first ply with its quiet checks, no pass mode).
     let use_tt = ctx.opts.qtt && qply > 0 && pending == 0 && ctx.opts.qmode != QMode::Pass;
@@ -1142,6 +1198,49 @@ fn quiescence_sp(
     }
     let mut unused = 0u16;
     quiescence_sp_body(game, alpha, beta, ply, qply, pending, 0, &mut unused, ctx)
+}
+
+/// Delay, first half of a turn with a seat of this team unable to move: it is lost, or drawn if not
+/// in check, unless its partner feeds it a piece or mates for good. So there is no stand-pat and
+/// no pass, and every such move is searched.
+fn quiescence_stuck(
+    game: &Game,
+    mut alpha: i32,
+    mut beta: i32,
+    ply: i32,
+    qply: u32,
+    pending: u8,
+    ctx: &mut Ctx,
+) -> Result<i32, Stopped> {
+    let maximise = game.team_to_move() == 1;
+    // The stuck seat is on board B: board A's seat moves first. `swap_moves` has only the moves
+    // that matter. Otherwise it is on board A, and B's seat moves first as usual; `push` ends the
+    // game at once if a move does not help.
+    let b_stuck = game.is_stuck(1);
+    let (mover, mut moves) = if b_stuck { (0, game.swap_moves()) } else { (1, game.legal_moves()) };
+    let mut best = if b_stuck {
+        if maximise { -INF } else { INF }
+    } else {
+        moves.retain(|m| is_capture(m) || gives_check(&game.boards[1], m));
+        terminal_score(game.stuck_score(0), ply + 1)
+    };
+    order(&mut moves);
+    let child_pending = pending & !(1 << mover);
+    for m in moves {
+        let child = if b_stuck { game.push_swap(m) } else { game.push(m) };
+        let score = quiescence_sp(&child, alpha, beta, ply + 1, qply + 1, child_pending, ctx)?;
+        if maximise {
+            best = best.max(score);
+            alpha = alpha.max(best);
+        } else {
+            best = best.min(score);
+            beta = beta.min(best);
+        }
+        if alpha >= beta {
+            break;
+        }
+    }
+    Ok(best)
 }
 
 /// `quiescence_sp` after the terminal and TT checks. `best_move` gets the capture that raised
@@ -1329,7 +1428,9 @@ fn quiet_checks(
     let Some(king) = pos.board().king_of(!us) else { return Ok(best) };
     for m in checking_candidates(pos, king) {
         let child = game.push(m);
-        let mates = child.result.is_some();
+        // Under Delay a mate that a drop could block does not end the game, but is searched first
+        // like one.
+        let mates = child.result.is_some() || child.timing == Timing::Delay && child.is_stuck(idx);
         if !mates {
             let b = &child.boards[idx];
             if !b.is_check() {
@@ -1479,8 +1580,22 @@ fn capture_victim_value(m: &Move) -> i32 {
     }
 }
 
+/// A root move and the board it is played on. Under Delay, a move on board A is a swap if board
+/// B's seat is the one to move.
+#[derive(Clone, Copy, PartialEq)]
+struct RootMove {
+    m: Move,
+    board: usize,
+}
+
+impl RootMove {
+    fn play(&self, game: &Game) -> Game {
+        if self.board == game.seat_to_move().0 { game.push(self.m) } else { game.push_swap(self.m) }
+    }
+}
+
 struct DepthResult {
-    best: Option<Move>,
+    best: Option<RootMove>,
     score: i32,
     nodes: u64,
     qnodes: u64,
@@ -1498,13 +1613,13 @@ fn search_depth(
     tt: &TranspositionTable,
     opts: Options,
     heuristics: &mut [Heuristics],
-    root_order: &[Move],
+    root_order: &[RootMove],
 ) -> Result<DepthResult, Stopped> {
     let maximise = game.team_to_move() == 1;
     let alpha = AtomicI32::new(-INF); // team 1 bound, raised as results arrive
     let beta = AtomicI32::new(INF); // team 2 bound, lowered as results arrive
     let next = AtomicUsize::new(0);
-    let best = Mutex::new((if maximise { -INF } else { INF }, None::<Move>));
+    let best = Mutex::new((if maximise { -INF } else { INF }, None::<RootMove>));
     let total_nodes = AtomicUsize::new(0);
     let total_qnodes = AtomicUsize::new(0);
     let seldepth = AtomicI32::new(0);
@@ -1537,7 +1652,7 @@ fn search_depth(
                         break;
                     }
                     let m = root_order[i];
-                    let child = game.push(m);
+                    let child = m.play(game);
                     let (a, b) = (alpha.load(Ordering::Relaxed), beta.load(Ordering::Relaxed));
                     // After the first root move, try a null window first (PVS at the root).
                     let first = i == 0;
@@ -1628,11 +1743,21 @@ pub fn search_with(
     tt: &TranspositionTable,
     mut on_depth: impl FnMut(&SearchResult),
 ) -> SearchResult {
-    let mut best = SearchResult { best: None, score: 0, depth: 0, seldepth: 0, nodes: 0, qnodes: 0 };
-    if game.result.is_some() {
+    let seat_board = game.seat_to_move().0;
+    let mut best =
+        SearchResult { best: None, best_board: seat_board, score: 0, depth: 0, seldepth: 0, nodes: 0, qnodes: 0 };
+    // Under Delay a position from real play can be lost in the model with no result set yet.
+    if let Some(result) = game.model_result() {
+        best.score = result;
         return best;
     }
-    let mut root_moves = game.legal_moves();
+    let on_board = |board: usize| move |m: Move| RootMove { m, board };
+    let mut root_moves: Vec<RootMove> = game.legal_moves().into_iter().map(on_board(seat_board)).collect();
+    // Delay: swaps join at depth 2, or at depth 1 if board B needs help, as in `alphabeta`.
+    let mut swaps: Vec<RootMove> = game.swap_moves().into_iter().map(on_board(0)).collect();
+    if game.boards[seat_board].is_check() || root_moves.is_empty() {
+        root_moves.append(&mut swaps);
+    }
     if root_moves.is_empty() {
         return best;
     }
@@ -1642,18 +1767,21 @@ pub fn search_with(
     let mut total_nodes = 0u64;
     let mut total_qnodes = 0u64;
 
-    order(&mut root_moves);
+    root_moves.sort_by_key(|r| plain_key(&r.m));
     let mut root_nodes: Option<Vec<u64>> = None;
-    let mut order_best: Option<Move> = None;
+    let mut order_best: Option<RootMove> = None;
     for depth in 1..=max_depth {
         // Order root moves by the effort they took last iteration (a refuted move is usually
         // cheap), then put the previous best move first.
         if let (true, Some(counts)) = (opts.root_order, root_nodes.take()) {
-            let mut pairs: Vec<(u64, Move)> = counts.into_iter().zip(root_moves.iter().copied()).collect();
+            let mut pairs: Vec<(u64, RootMove)> = counts.into_iter().zip(root_moves.iter().copied()).collect();
             pairs.sort_by_key(|&(n, _)| std::cmp::Reverse(n));
             root_moves = pairs.into_iter().map(|(_, m)| m).collect();
         } else {
-            order(&mut root_moves);
+            root_moves.sort_by_key(|r| plain_key(&r.m));
+        }
+        if depth > 1 {
+            root_moves.append(&mut swaps);
         }
         if let Some(prev) = &order_best {
             if let Some(pos) = root_moves.iter().position(|m| m == prev) {
@@ -1678,7 +1806,8 @@ pub fn search_with(
                 let leaf_ok = !opts.parity || !any_same || same_board(u32::from(game.phase) + depth);
                 if leaf_ok || mate || best.best.is_none() {
                     best = SearchResult {
-                        best: r.best,
+                        best: r.best.map(|b| b.m),
+                        best_board: r.best.map_or(seat_board, |b| b.board),
                         score: r.score,
                         depth,
                         seldepth: r.seldepth.max(0) as u32,
@@ -1690,7 +1819,7 @@ pub fn search_with(
                     best.nodes = total_nodes;
                     best.qnodes = total_qnodes;
                 }
-                if mate {
+                if mate && swaps.is_empty() {
                     break;
                 }
             }

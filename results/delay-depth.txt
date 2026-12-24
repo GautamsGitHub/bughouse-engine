@@ -1,0 +1,71 @@
+Delay timing (M-02): depth against sym
+======================================
+
+2026-12-24, commit d4a3884, default search options, bench/positions10.txt. AMD Ryzen 5 5625U (6 cores,
+12 threads), WSL2. Nothing else heavy was seen running; load average was about 2 at each start.
+The next speed commit, 414c34f, is about 3% faster and has the same node counts; the times here are from
+before it.
+
+A. 10 seconds per position, 4 threads, 64 MB table, one run each:
+   BENCH_HASH_MB=64 BENCH_MOVETIME_MS=10000 BUGHOUSE_ORDER=<sym|delay> bench detail bench/positions10.txt 64 4
+Columns: index, move, score (team 1), nodes in completed iterations, seconds, deepest completed depth,
+selective depth, quiescence nodes. An iteration cut off by the clock counts for neither depth nor nodes.
+
+--- sym
+  0 e4d5        -203   23709787   10.001 depth 12 sel 20 q 12195363
+  1 c1a3          71   24564989   10.001 depth 11 sel 19 q 13903289
+  2 e4e5       -2582   10392665   10.001 depth 9 sel 17 q 8976841
+  3 e7e6         -34   39722015   10.001 depth 12 sel 20 q 22130868
+  4 f1b5          -5   11147615   10.001 depth 10 sel 18 q 6090386
+  5 b4b5      -99994      69904    0.030 depth 5 sel 13 q 56990
+  6 g4f5       -1185   38336824   10.000 depth 12 sel 20 q 22331224
+  7 b1c3         -53   13083187   10.001 depth 10 sel 18 q 6901273
+  8 c1e3       -1062   18891492   10.001 depth 10 sel 18 q 11232407
+  9 d5f4         251   20924695   10.001 depth 12 sel 20 q 10668744
+total depth 64 threads 4: 10 positions, 200843173 nodes, 90.120 s
+
+--- delay
+  0 B:e4d5      -193   30224152   10.000 depth 12 sel 20 q 16152745
+  1 B:d1a4       101   27886427   10.001 depth 11 sel 19 q 16236644
+  2 A:h6f5     -3669   49787818   10.000 depth 10 sel 18 q 39030172
+  3 A:e7e5      -132   28651028   10.000 depth 12 sel 20 q 16074185
+  4 B:f1c4       -80   18201617   10.000 depth 10 sel 18 q 10040300
+  5 B:b4b5    -99994      70490    0.031 depth 5 sel 13 q 57295
+  6 B:g4f5      -998   17540226   10.001 depth 11 sel 19 q 10465400
+  7 B:d1f3       -17   13612469   10.001 depth 10 sel 18 q 7261813
+  8 B:c1e3     -1062   24512419   10.001 depth 10 sel 18 q 14460233
+  9 A:d5f4       372   17448865   10.001 depth 12 sel 20 q 8879511
+total depth 64 threads 4: 10 positions, 227935511 nodes, 90.108 s
+
+B. Fixed depth 7, 1 thread, 16 MB table (three runs; times 2.29-2.40 s sym, 2.82-2.90 s delay):
+   BUGHOUSE_ORDER=<sym|delay> bench detail bench/positions10.txt 7 1
+
+--- sym (moves, scores and node counts identical to 56ff6cc, before this work)
+  0 e4d5        -212     371886    0.199 depth 7 sel 15 q 186881
+  1 c1a3        -130     293573    0.222 depth 7 sel 15 q 153294
+  2 e4e5       -2192     812307    0.404 depth 7 sel 15 q 537465
+  3 a6c5        -103     352944    0.135 depth 7 sel 15 q 197525
+  4 d2d4         -11     505022    0.251 depth 7 sel 15 q 284584
+  5 b4b5      -99994      51999    0.036 depth 5 sel 13 q 40338
+  6 b5a6        -827     413167    0.238 depth 7 sel 15 q 224922
+  7 d1f3         -24     350779    0.148 depth 7 sel 15 q 166836
+  8 Q@h4        -767     809428    0.572 depth 7 sel 15 q 426811
+  9 d5f6         360     371010    0.196 depth 7 sel 15 q 193087
+total depth 7 threads 1: 10 positions, 4332115 nodes, 2.403 s
+
+--- delay
+  0 B:e4d5      -198     300214    0.169 depth 7 sel 15 q 134015
+  1 B:a2a3       117     446092    0.274 depth 7 sel 15 q 262701
+  2 A:h6f5     -3108     957645    0.515 depth 7 sel 15 q 576079
+  3 A:a6c5      -103     504132    0.231 depth 7 sel 15 q 282305
+  4 B:d2d4       -11     518830    0.246 depth 7 sel 15 q 296697
+  5 B:b4b5    -99994      50922    0.036 depth 5 sel 13 q 39202
+  6 B:b5a6      -821     534243    0.291 depth 7 sel 15 q 326720
+  7 B:d1f3       -24     364354    0.162 depth 7 sel 15 q 175480
+  8 B:Q@h4      -807    1054194    0.727 depth 7 sel 15 q 577147
+  9 A:d5f6       394     357843    0.163 depth 7 sel 15 q 193873
+total depth 7 threads 1: 10 positions, 5088469 nodes, 2.817 s
+
+C. Speed of sym, 56ff6cc against 414c34f, command B, alternating runs, seconds:
+   56ff6cc  2.109 2.095 2.077 2.083 2.072 2.070
+   414c34f  2.123 2.091 2.090 2.090 2.100 2.090

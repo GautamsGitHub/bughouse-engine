@@ -50,8 +50,9 @@ fn play_game(opening: &Game, candidate_team: u8, movetime: Duration, max_plies: 
         };
         let res = search(&game, 64, 1, &control, |_| {});
         match res.best {
-            Some(m) => game = game.push(m),
-            None => return (Outcome::Draw, plies),
+            Some(m) => game = game.play_real(res.best_board, m).expect("the search returns legal moves"),
+            // Under Delay: the side to move is stuck and cannot be saved. The score says who won.
+            None => return (classify(res.score, candidate_team), plies),
         }
         plies += 1;
     }
@@ -73,7 +74,7 @@ fn main() {
         .map(|l| {
             let l = l.unwrap();
             let (a, b) = l.split_once('|').expect("fenA | fenB");
-            Game::from_fens_with(a.trim(), b.trim(), bughouse_uci::game::SeatOrder::from_env()).expect("opening FEN")
+            Game::from_fens_timed(a.trim(), b.trim(), bughouse_uci::game::Timing::from_env()).expect("opening FEN")
         })
         .collect();
     assert!(!openings.is_empty(), "no openings");

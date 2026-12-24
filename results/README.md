@@ -53,6 +53,7 @@ commit 83c5041 (4.33 million nodes, about 2 million per second on one thread).
 | `prune-round2.txt` | 22 Dec | 8f8a798 | sym | positions10; balanced1000 | [S-05](../docs/experiments/S-05-futility-and-tuning.md) |
 | `move-ordering.txt` | 22 Dec | 3d97b84 (tag `exp/O-02-move-ordering`) | sym | positions10, positions40 | [O-02](../docs/experiments/O-02-move-ordering.md) |
 | `pair-selectivity.txt` | 22 Dec | f07f9c0 | sym | positions10, positions40; balanced1000-sym | [S-08](../docs/experiments/S-08-pair.md) |
+| `delay-depth.txt` | 24 Dec | d4a3884 | sym, delay | positions10 | [M-02](../docs/experiments/M-02-delay-timing.md) |
 
 Two later matches have no file of their own. Their numbers are in
 [S-08](../docs/experiments/S-08-pair.md) (confirmation match) and

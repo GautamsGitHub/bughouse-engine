@@ -1,5 +1,5 @@
-//! Two-board bughouse engine in a fixed ply order (default SYM: A-White, B-White, A-Black,
-//! B-Black; see `game::SeatOrder`).
+//! Two-board bughouse engine. The turn order is fixed (default SYM: A-White, B-White, A-Black,
+//! B-Black; see `game::SeatOrder`) or follows a time limit per move (`game::Timing::Delay`).
 //!
 //! Rules come from shakmaty's Crazyhouse. Captured pieces are handed to the partner's pocket on the
 //! other board, as pychess does. Team 1 holds A-White and B-Black; team 2 holds B-White and A-Black.

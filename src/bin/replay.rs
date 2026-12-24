@@ -2,7 +2,7 @@
 //! usage: replay <file.bpgn> [stop-cycle letter, e.g. 8A]
 use std::str::FromStr;
 
-use bughouse_uci::game::Game;
+use bughouse_uci::game::{Game, SeatOrder, Timing};
 use fen_util::fen;
 use shakmaty::san::SanPlus;
 use shakmaty::{Color, Position};
@@ -37,11 +37,11 @@ fn main() {
     let stop = args.get(2).cloned();
     // Files written before the SYM default follow A, B, b, a: the SKEW order. BUGHOUSE_ORDER
     // selects another (e.g. sym for games written by `play` now).
-    let order = match std::env::var("BUGHOUSE_ORDER") {
-        Ok(s) if !s.trim().is_empty() => bughouse_uci::game::SeatOrder::parse(&s).expect("BUGHOUSE_ORDER"),
-        _ => bughouse_uci::game::SeatOrder::Skew,
+    let timing = match std::env::var("BUGHOUSE_ORDER") {
+        Ok(s) if !s.trim().is_empty() => Timing::parse(&s).expect("BUGHOUSE_ORDER"),
+        _ => Timing::Ordered(SeatOrder::Skew),
     };
-    let mut game = Game::start_with(order);
+    let mut game = Game::start_timed(timing);
     let tokens: Vec<&str> = text
         .lines()
         .filter(|l| !l.starts_with('['))
@@ -64,12 +64,9 @@ fn main() {
             }
             let san_text = tokens[i + 1];
             let san = SanPlus::from_str(san_text).unwrap_or_else(|e| panic!("{san_text}: {e}")).san;
-            assert_eq!(game.seat_to_move(), (board, colour), "turn mismatch at {label}");
+            assert_eq!((board, game.boards[board].turn()), (board, colour), "turn mismatch at {label}");
             let m = san.to_move(&game.boards[board]).unwrap_or_else(|e| panic!("{label} {san_text}: {e}"));
-            if !game.legal_moves().contains(&m) {
-                panic!("{label} {san_text} illegal here");
-            }
-            game = game.push(m);
+            game = game.play_real(board, m).unwrap_or_else(|| panic!("{label} {san_text} illegal here"));
             i += 2;
         } else {
             i += 1;
