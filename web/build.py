@@ -7,6 +7,8 @@ Needs the WebAssembly target once: rustup target add wasm32-wasip1
 """
 import base64
 import gzip
+import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -22,8 +24,14 @@ def replace(text, old, new):
 
 def main():
     out = Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "target/web/index.html"
+    # Panic messages name source files. Keep the home folder out of those of the dependencies. Cargo
+    # adds these flags to the ones in .cargo/config.toml.
+    cargo_home = os.environ.get("CARGO_HOME") or Path.home() / ".cargo"
+    flags = json.dumps([f"--remap-path-prefix={cargo_home}=/cargo"])
     subprocess.run(
-        ["cargo", "rustc", "--lib", "--release", "--target", TARGET, "--crate-type", "cdylib"], cwd=ROOT, check=True
+        ["cargo", "rustc", "--config", f"target.{TARGET}.rustflags={flags}",
+         "--lib", "--release", "--target", TARGET, "--crate-type", "cdylib"],
+        cwd=ROOT, check=True,
     )
     wasm = (ROOT / "target" / TARGET / "release/bughouse_uci.wasm").read_bytes()
     packed = base64.b64encode(gzip.compress(wasm, 9, mtime=0)).decode()
