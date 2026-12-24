@@ -651,7 +651,7 @@ impl Game {
 
     /// What a side to move on board `idx` with no legal move gets if nothing frees it: a loss in
     /// check, else a draw.
-    fn stuck_score(&self, idx: usize) -> i32 {
+    pub(crate) fn stuck_score(&self, idx: usize) -> i32 {
         let board = &self.boards[idx];
         match (board.is_check(), team_of(idx, board.turn())) {
             (false, _) => 0,
@@ -730,7 +730,7 @@ impl Game {
 
     /// Delay: whether the seat on board A may move before its partner, who is to move.
     #[inline(always)]
-    fn may_swap(&self) -> bool {
+    pub(crate) fn may_swap(&self) -> bool {
         self.timing == Timing::Delay && (self.phase == 1 || self.phase == 3)
     }
 

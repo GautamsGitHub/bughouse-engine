@@ -2,11 +2,16 @@
 //! quit, d.
 //!
 //! position accepts:
-//!   position startpos [moves m1 m2 ...]              (plain, fixed ply order; option SeatOrder)
+//!   position startpos [moves m1 m2 ...]              (plain, fixed ply order; option Timing)
 //!   position fen <fenA> | <fenB> [moves m1 m2 ...]  (plain)
 //!   position fen <fenA> | <fenB> moves <A moves> | <B moves>   (pychess per-board form)
 //!
 //! Per-board form is replayed in the fixed order, so the interleaving is exact.
+//!
+//! With Timing set to delay there is no fixed order, so every move in `position` and `bestmove`
+//! names its board: `A:e2e4`, `B:N@f3`. The per-board form is not accepted. `team 1` or `team 2`
+//! before `moves` says which team moves next when each is on move on one board:
+//!   position fen <fenA> | <fenB> team 2 moves A:e2e4 B:e2e4
 
 use std::io::{self, BufRead, Write};
 use std::str::FromStr;
@@ -17,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use shakmaty::{fen::Fen, uci::UciMove, CastlingMode, EnPassantMode, Move};
 
-use crate::game::{Game, SeatOrder, MATE, START_FEN};
+use crate::game::{Game, Timing, MATE, START_FEN};
 use crate::eval::evaluate;
 use crate::search::{search_with, Control, Options, TranspositionTable, DEFAULT_HASH_MB};
 
@@ -27,8 +32,8 @@ pub const DEFAULT_DEPTH: u32 = 3;
 
 pub struct Engine {
     game: Game,
-    /// Fixed ply order for new games and positions (the SeatOrder option).
-    order: SeatOrder,
+    /// Turn order for new games and positions (the Timing option).
+    timing: Timing,
     threads: usize,
     hash_mb: usize,
     /// Search features, from the SearchOptions string option (see `Options::parse`).
@@ -39,8 +44,13 @@ pub struct Engine {
     worker: Option<JoinHandle<()>>,
 }
 
-fn move_text(m: &Move) -> String {
-    m.to_uci(CastlingMode::Standard).to_string()
+/// UCI text of a move. Under Delay it starts with the board: `A:` or `B:`.
+fn move_text(m: &Move, board: usize, timing: Timing) -> String {
+    let text = m.to_uci(CastlingMode::Standard);
+    match timing {
+        Timing::Ordered(_) => text.to_string(),
+        Timing::Delay => format!("{}:{text}", ["A", "B"][board]),
+    }
 }
 
 impl Default for Engine {
@@ -53,7 +63,7 @@ impl Engine {
     pub fn new() -> Engine {
         Engine {
             game: Game::start(),
-            order: SeatOrder::default(),
+            timing: Timing::default(),
             threads: 1,
             hash_mb: DEFAULT_HASH_MB,
             opts: Options::default(),
@@ -87,8 +97,8 @@ impl Engine {
                     "option name Threads type spin default 1 min 1 max 64\n\
                      option name Hash type spin default {DEFAULT_HASH_MB} min 1 max 4096\n\
                      option name SearchOptions type string default default\n\
-                     option name SeatOrder type combo default {} var skew var sym var mix\nuciok",
-                    SeatOrder::default().name()
+                     option name Timing type combo default {} var sym var skew var mix var delay\nuciok",
+                    Timing::default().name()
                 );
             }
             "isready" => {
@@ -96,7 +106,7 @@ impl Engine {
             }
             "ucinewgame" => {
                 self.stop_worker();
-                self.game = Game::start_with(self.order);
+                self.game = Game::start_timed(self.timing);
                 self.tt.clear();
             }
             "setoption" => {
@@ -146,12 +156,12 @@ impl Engine {
                 return;
             }
         }
-        if lower.starts_with("name seatorder") {
+        if lower.starts_with("name timing") {
             let v = lower.split_once("value").map_or("", |(_, v)| v.trim());
-            match SeatOrder::parse(v) {
-                Ok(o) => {
-                    self.order = o;
-                    self.game = Game::start_with(o);
+            match Timing::parse(v) {
+                Ok(t) => {
+                    self.timing = t;
+                    self.game = Game::start_timed(t);
                     self.tt.clear();
                 }
                 Err(e) => {
@@ -174,16 +184,19 @@ impl Engine {
     }
 
     fn cmd_position(&mut self, args: &str, out: &mut dyn Write) {
-        // Each branch returns (fen pair, move text with the leading "moves" keyword removed).
-        let (fens, moves_part) = if let Some(rest) = args.strip_prefix("startpos") {
-            let rest = rest.trim();
-            let moves = rest.strip_prefix("moves").unwrap_or("").trim().to_string();
-            (format!("{START_FEN} | {START_FEN}"), moves)
-        } else if let Some(rest) = args.strip_prefix("fen ") {
-            match rest.split_once(" moves") {
-                Some((fens, moves)) => (fens.to_string(), moves.trim().to_string()),
-                None => (rest.to_string(), String::new()),
-            }
+        // <fens or startpos> [team N] [moves ...]
+        let (setup, moves) = match args.split_once("moves") {
+            Some((setup, moves)) => (setup.trim(), moves.trim()),
+            None => (args.trim(), ""),
+        };
+        let (setup, team) = match setup.split_once(" team ") {
+            Some((setup, team)) => (setup.trim(), Some(team.trim())),
+            None => (setup, None),
+        };
+        let fens = if setup == "startpos" {
+            format!("{START_FEN} | {START_FEN}")
+        } else if let Some(fens) = setup.strip_prefix("fen ") {
+            fens.to_string()
         } else {
             let _ = writeln!(out, "info string position needs startpos or fen");
             return;
@@ -194,14 +207,18 @@ impl Engine {
             let _ = writeln!(out, "info string position needs two FENs separated by |");
             return;
         }
-        let game = match Game::from_fens_with(parts[0], parts[1], self.order) {
-            Ok(g) => g,
-            Err(e) => {
-                let _ = writeln!(out, "info string {e}");
-                return;
-            }
-        };
-        match apply_moves(game, &moves_part) {
+        let game = Game::from_fens_timed(parts[0], parts[1], self.timing)
+            .and_then(|game| match team {
+                None => Ok(game),
+                Some(team) => team
+                    .parse()
+                    .ok()
+                    .filter(|t| matches!(t, 1 | 2))
+                    .and_then(|t| game.with_team_on_turn(t))
+                    .ok_or_else(|| format!("team {team} cannot be chosen to move next here")),
+            })
+            .and_then(|game| apply_moves(game, moves));
+        match game {
             Ok(g) => self.game = g,
             Err(e) => {
                 let _ = writeln!(out, "info string {e}");
@@ -248,7 +265,6 @@ impl Engine {
         let (tx, rx) = std::sync::mpsc::channel::<String>();
         let handle = std::thread::spawn(move || {
             let control = Control { stop: &stop, deadline, eval: &evaluate };
-            let mut last: Option<Move> = None;
             let res = search_with(&game, depth, threads, &control, opts, &tt, |r| {
                 let kind = score_text(r.score, game.team_to_move());
                 let ms = started.elapsed().as_millis().max(1);
@@ -260,13 +276,11 @@ impl Engine {
                     r.nodes,
                     u128::from(r.nodes) * 1000 / ms,
                     ms,
-                    r.best.as_ref().map(move_text).unwrap_or_default()
+                    r.best.as_ref().map(|m| move_text(m, r.best_board, game.timing)).unwrap_or_default()
                 ));
             });
-            if res.best.is_some() {
-                last = res.best.clone();
-            }
-            let text = last.as_ref().map(move_text).unwrap_or_else(|| "0000".into());
+            let text =
+                res.best.as_ref().map(|m| move_text(m, res.best_board, game.timing)).unwrap_or_else(|| "0000".into());
             let _ = tx.send(format!("bestmove {text}"));
         });
         // Flush worker output on a separate thread so `go` returns at once.
@@ -299,6 +313,9 @@ fn apply_moves(mut game: Game, text: &str) -> Result<Game, String> {
         return Ok(game);
     }
     if text.contains('|') {
+        if game.timing == Timing::Delay {
+            return Err("with Timing delay, give moves as A:e2e4 B:e2e4, in the order played".into());
+        }
         let (a, b) = text.split_once('|').ok_or("per-board form needs one |")?;
         let mut queues = [
             a.split_whitespace().map(str::to_string).collect::<Vec<_>>(),
@@ -330,15 +347,17 @@ fn apply_moves(mut game: Game, text: &str) -> Result<Game, String> {
 }
 
 fn play(game: &Game, token: &str) -> Result<Game, String> {
-    let (board, _) = game.seat_to_move();
-    let uci = UciMove::from_str(token).map_err(|_| format!("bad move {token}"))?;
-    let m = uci
-        .to_move(&game.boards[board])
-        .map_err(|_| format!("illegal move {token}"))?;
-    if !game.legal_moves().contains(&m) {
-        return Err(format!("illegal move {token}"));
-    }
-    Ok(game.push(m))
+    let (board, text) = match game.timing {
+        Timing::Ordered(_) => (game.seat_to_move().0, token),
+        Timing::Delay => match token.split_once(':') {
+            Some(("A" | "a", text)) => (0, text),
+            Some(("B" | "b", text)) => (1, text),
+            _ => return Err(format!("move {token} needs a board: A:{token} or B:{token}")),
+        },
+    };
+    let uci = UciMove::from_str(text).map_err(|_| format!("bad move {token}"))?;
+    let m = uci.to_move(&game.boards[board]).map_err(|_| format!("illegal move {token}"))?;
+    game.play_real(board, m).ok_or_else(|| format!("illegal move {token}"))
 }
 
 pub fn run_stdin() -> i32 {
