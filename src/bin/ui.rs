@@ -108,25 +108,7 @@ fn main() {
     let port: u16 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(8080);
     let threads: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(4).max(1);
     let hash_mb: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(64).max(1);
-    let server = Arc::new(Server {
-        state: Mutex::new(State {
-            team: 1,
-            snaps: vec![Snapshot { game: Game::start_timed(fixed_order()), ply: None }],
-            clock: None,
-            flagged: None,
-            generation: 0,
-            move_now: false,
-            stop: Arc::new(AtomicBool::new(false)),
-            status: Status::Idle,
-            since: Instant::now(),
-            history: Vec::new(),
-            new_table: false,
-            message: String::new(),
-        }),
-        changed: Condvar::new(),
-        tt: TranspositionTable::new(hash_mb),
-        threads,
-    });
+    let server = Arc::new(Server::new(threads, hash_mb));
     let listener = TcpListener::bind(("127.0.0.1", port)).expect("bind port");
     println!("bughouse UI: open http://localhost:{port}  (search threads: {threads}, hash: {hash_mb} MB)");
     let controller = Arc::clone(&server);
@@ -264,6 +246,29 @@ impl State {
 // Requests
 
 impl Server {
+    /// Starts with an untimed game, the human playing team 1.
+    fn new(threads: usize, hash_mb: usize) -> Server {
+        Server {
+            state: Mutex::new(State {
+                team: 1,
+                snaps: vec![Snapshot { game: Game::start_timed(fixed_order()), ply: None }],
+                clock: None,
+                flagged: None,
+                generation: 0,
+                move_now: false,
+                stop: Arc::new(AtomicBool::new(false)),
+                status: Status::Idle,
+                since: Instant::now(),
+                history: Vec::new(),
+                new_table: false,
+                message: String::new(),
+            }),
+            changed: Condvar::new(),
+            tt: TranspositionTable::new(hash_mb),
+            threads,
+        }
+    }
+
     /// Locks the state, first ending the game if a clock has run out. Every access goes through
     /// here, so nothing can be played after a deadline.
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -770,4 +775,54 @@ fn state_json(st: &State) -> String {
         value,
         label
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// White is mated by Qh4, but a piece on f2 or g3 would block.
+    const WAITING_MATE: &str = "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR[] w KQkq - 1 3";
+    const START: &str = bughouse_uci::game::START_FEN;
+
+    /// Runs a 2 s Delay game from a position until it ends (or `plies` are played).
+    fn run(human: u8, fen_a: &str, fen_b: &str, plies: usize) -> (Option<String>, Vec<(usize, String)>) {
+        let server = Arc::new(Server::new(1, 1));
+        server.new_game(human, Some(Duration::from_secs(2)));
+        server.lock().snaps[0].game = Game::from_fens_timed(fen_a, fen_b, Timing::Delay).unwrap();
+        let controller = Arc::clone(&server);
+        std::thread::spawn(move || controller.run_engine());
+        server.set_running(true);
+        loop {
+            std::thread::sleep(Duration::from_millis(20));
+            let st = server.lock();
+            if st.over() || st.snaps.len() > plies {
+                let moves = st.snaps.iter().filter_map(|s| s.ply.as_ref()).map(|p| (p.board, p.uci.clone())).collect();
+                return (result_text(&st), moves);
+            }
+        }
+    }
+
+    #[test]
+    fn a_mated_player_waits_until_its_clock_runs_out() {
+        let (result, moves) = run(2, WAITING_MATE, START, 9);
+        assert!(moves.is_empty());
+        assert_eq!(result.as_deref(), Some("You win: checkmate, no blocking piece in time"));
+    }
+
+    #[test]
+    fn the_partner_feeds_a_blocking_piece() {
+        // The engine holds A-Black and the mated B-White; dxe4 wins the pawn that can block.
+        let fen_a = "rnbqkbnr/ppp1pppp/8/3p4/4P3/P7/1PPP1PPP/RNBQKBNR[] b KQkq - 0 2";
+        let (_, moves) = run(1, fen_a, WAITING_MATE, 2);
+        assert_eq!(moves[0], (0, "d5e4".into()));
+        assert!(moves[1].0 == 1 && moves[1].1.starts_with("P@"), "{moves:?}");
+    }
+
+    #[test]
+    fn the_partner_of_a_stuck_player_still_moves() {
+        let fen_a = "rnbqkbnr/pppppppp/8/8/8/P7/1PPPPPPP/RNBQKBNR[] b KQkq - 0 1";
+        let (_, moves) = run(1, fen_a, WAITING_MATE, 1);
+        assert_eq!((moves.len(), moves[0].0), (1, 0));
+    }
 }
