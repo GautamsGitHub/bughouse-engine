@@ -521,10 +521,12 @@ impl Game {
             return shakmaty::MoveList::new();
         }
         let (board, _) = self.seat_to_move();
+        let Some(fed) = self.fed else {
+            // Returned directly: copying the large list would be slow.
+            return self.boards[board].legal_moves();
+        };
         let mut moves = self.boards[board].legal_moves();
-        if let Some(fed) = self.fed {
-            moves.retain(|m| matches!(m, Move::Put { role, .. } if *role == fed));
-        }
+        moves.retain(|m| matches!(m, Move::Put { role, .. } if *role == fed));
         moves
     }
 
