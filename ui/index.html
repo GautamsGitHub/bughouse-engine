@@ -207,6 +207,7 @@
     <fieldset>
       <legend>Format</legend>
       <label><input type="radio" name="format" value="fixed" checked> <span>No clock: the four players move in a fixed order</span></label>
+      <label><input type="radio" name="format" value="alternating"> <span>No clock: teams take turns, one move on each board, and choose which board to move on first</span></label>
       <label><input type="radio" name="format" value="delay"> <span>Timed: both boards at once,
         <input type="number" id="seconds" min="1" max="600" value="10"> s per move</span></label>
     </fieldset>
@@ -295,7 +296,7 @@ function pieceEl(role, color) { return el("piece", ROLE[role] + " " + color); }
 const drawn = [null, null];
 function render() {
   if (!S) return;
-  // Order strip. Under Delay two seats are on move at once.
+  // Order strip. Except in the fixed order, two seats are on move at once.
   const order = document.getElementById("order"); order.innerHTML = "";
   seats().forEach(([b, c], i) => {
     const you = teamOf(b, c) === S.team;
@@ -316,7 +317,7 @@ function render() {
   // Status.
   const st = document.getElementById("status");
   if (S.result) st.innerHTML = `<span class="result">${S.result}</span>`;
-  else if (S.delay) st.textContent = delayStatus();
+  else if (S.format !== "fixed") st.textContent = turnStatus();
   else {
     const b = S.boards[0].onMove ? 0 : 1, { color } = S.boards[b];
     st.textContent = color === myColor(b) ? `Your move on board ${"AB"[b]} (${color}). Take your time.`
@@ -336,12 +337,15 @@ function render() {
   renderMoves();
 }
 
-function delayStatus() {
+function turnStatus() {
   if (stopped()) return S.delay.started ? "Paused." : `${S.delay.seconds} seconds per move, on both boards at once.`;
-  const mine = [0, 1].filter(b => S.boards[b].color === myColor(b));
+  const mine = [0, 1].filter(b => S.boards[b].onMove && S.boards[b].color === myColor(b));
   const free = mine.filter(b => !S.boards[b].stuck).map(b => "AB"[b]);
-  if (free.length) return `Your move on ${free.length > 1 ? "both boards" : "board " + free[0]}.`;
-  return mine.length ? "Waiting for a piece to block." : "Engine to move on both boards.";
+  if (free.length > 1) return "Your move on both boards" + (S.delay ? "." : ": start on either.");
+  if (free.length) return `Your move on board ${free[0]}` + (mine.length > 1 ? ": your other board needs a piece." : ".");
+  if (mine.length) return "Waiting for a piece to block.";
+  const theirs = [0, 1].filter(b => S.boards[b].onMove).map(b => "AB"[b]);
+  return `Engine to move on ${theirs.length > 1 ? "both boards" : "board " + theirs[0]}.`;
 }
 
 // The server owns the time; between polls the page counts down from the last reply.
@@ -486,8 +490,8 @@ document.getElementById("promo").addEventListener("click", e => {
 // ---- engine panel ----
 function fmtMs(ms) { return ms < 1000 ? ms + " ms" : (ms / 1000).toFixed(ms < 10000 ? 1 : 0) + " s"; }
 function fmtNodes(n) { return n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(0) + "k" : n; }
-// Under Delay the best move may be on either board.
-const moveText = d => (S.delay && d.board !== null ? "AB"[d.board] + " " : "") + (d.san || "–");
+// Except in the fixed order, the best move may be on either board.
+const moveText = d => (S.format !== "fixed" && d.board !== null ? "AB"[d.board] + " " : "") + (d.san || "–");
 const engineIdle = () => S.think ? "The engine thinks on its turn." : "The engine thinks on its turn and moves when you click.";
 const ENGINE_STATUS = { thinking: "Thinking", holding: "Waiting", stuck: "Waiting", pondering: "Pondering" };
 const ENGINE_NOTE = { holding: "Waiting for your move before playing.", stuck: "Waiting for a piece to block.",
@@ -552,7 +556,7 @@ document.querySelector("#newdialog form").onsubmit = () => {
   const picked = name => document.querySelector(`input[name=${name}]:checked`).value;
   const seconds = Math.min(600, Math.max(1, Math.round(+document.getElementById("seconds").value) || 10));
   sel = null; window.engineFailed = false;
-  api(`/new?team=${picked("team")}` + (picked("format") === "delay" ? `&delay=${seconds}` : ""));
+  api(`/new?team=${picked("team")}` + (picked("format") === "delay" ? `&delay=${seconds}` : `&format=${picked("format")}`));
 };
 document.getElementById("seconds").onfocus = () => { document.querySelector("input[name=format][value=delay]").checked = true; };
 document.getElementById("think").onchange = e => api("/think?seconds=" + e.target.value);
@@ -577,9 +581,9 @@ setInterval(() => {
 // The browser build starts with a new game. The server may have one running: offer its format again.
 if (typeof localApi === "function") { api("/think?seconds=2"); dialog.showModal(); }
 else api("/state").then(() => {
-  if (!S || !S.delay) return;
-  document.querySelector("input[name=format][value=delay]").checked = true;
-  document.getElementById("seconds").value = S.delay.seconds;
+  if (!S) return;
+  document.querySelector(`input[name=format][value=${S.delay ? "delay" : S.format}]`).checked = true;
+  if (S.delay) document.getElementById("seconds").value = S.delay.seconds;
 });
 </script>
 </body>

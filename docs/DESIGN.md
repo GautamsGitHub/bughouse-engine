@@ -49,6 +49,9 @@ option, so a turn is one move on each board.
 - **Assumption:** players pass and drop a piece almost instantly, so a rescue needs a turn but no time. The
   search does not consider stalling to run down the clock.
 
+The browser UI offers the same model without clocks (`session::Format::Alternating`). There the turns are
+enforced, and `Game::model_result` ends the game.
+
 `src/clock.rs` holds the clocks and timing decisions as pure functions.
 
 ## Search (`src/search.rs`)

@@ -106,8 +106,9 @@ pub extern "C" fn page_task() -> *const u8 {
             let ms = |d: Option<Duration>| d.map_or(0, |d| d.as_millis());
             let clock = task.clock.as_ref();
             let mut text = format!(
-                "{} {} {} {} {}",
+                "{} {} {} {} {} {}",
                 task.team,
+                task.game.timing.name(),
                 ms(clock.map(|c| c.per_move)),
                 ms(clock.map(|c| c.left(0, now))),
                 ms(clock.map(|c| c.left(1, now))),
@@ -235,11 +236,10 @@ pub extern "C" fn engine_run(age_ms: u32) {
 fn parse_task(text: &str, age: Duration) -> Option<Task> {
     let mut words = text.split_whitespace();
     let team = words.next()?.parse().ok()?;
+    let timing = Timing::parse(words.next()?).ok()?;
     let mut ms = || Some(Duration::from_millis(words.next()?.parse().ok()?));
     let (per_move, left, think) = (ms()?, [ms()?, ms()?], ms()?);
-    let delay = !per_move.is_zero();
-    let clock = delay.then(|| Clock::running_with(per_move, left.map(|d| d.saturating_sub(age)), Instant::now()));
-    let timing = if delay { Timing::Delay } else { Timing::Ordered(SeatOrder::default()) };
+    let clock = (!per_move.is_zero()).then(|| Clock::running_with(per_move, left.map(|d| d.saturating_sub(age)), Instant::now()));
     let (_, game) = parse_moves(&Game::start_timed(timing), words)?;
     Some(Task { game, generation: 0, team, clock, think: Some(think).filter(|d| !d.is_zero()), ponder: false })
 }
