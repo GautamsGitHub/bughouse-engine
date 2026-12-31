@@ -116,8 +116,13 @@ pub enum Timing {
     ///
     /// Phases 0-3 are exactly `sym`. The order inside a turn matters only if the first move
     /// captures a role the partner does not hold and the partner then drops it, so board B moves
-    /// first unless a swap (see `swap_moves`) does that. A player with no legal move may wait for
-    /// a piece from the partner, so a checkmate that a drop could block is not final at once.
+    /// first unless a swap (see `swap_moves`) does that.
+    ///
+    /// The first team to capture a king wins, and the game ends as soon as that is certain. A
+    /// player with no legal move, in check or not, loses unless the partner supplies a piece in
+    /// the same turn: every move would leave the king to be captured. So a mate wins at once if no
+    /// drop could block it, but not if the mover's partner has no legal move, since that king
+    /// falls first.
     Delay,
 }
 
@@ -176,7 +181,7 @@ pub struct Game {
     /// Delay: per board, whether its side to move has no legal move. Always false when Ordered.
     stuck: [bool; 2],
     /// None while running. Otherwise the outcome from team 1's point of view:
-    /// +MATE (team 1 wins), -MATE (team 2 wins), or 0 (draw by stalemate).
+    /// +MATE (team 1 wins), -MATE (team 2 wins), or 0 (draw by stalemate, Ordered only).
     pub result: Option<i32>,
     /// Zobrist hash of each board on its own (pieces, promoted flags, pockets, turn, castling, ep).
     /// Kept up to date by `push`, which rehashes only the boards it changes.
@@ -397,7 +402,7 @@ impl Game {
         let mut game = Game::from_parts_timed(boards, phase, None, timing);
         game.result = match timing {
             Timing::Ordered(_) => game.terminal_result_for(0).or_else(|| game.terminal_result_for(1)),
-            Timing::Delay => game.final_mate(0).or_else(|| game.final_mate(1)),
+            Timing::Delay => game.final_result(game.seat_to_move().0),
         };
         Ok(game)
     }
@@ -529,7 +534,7 @@ impl Game {
         let mut next = self.play_board(idx, m, next_phase(self.phase));
         next.result = match self.timing {
             Timing::Ordered(_) => next.terminal_result_for(idx),
-            Timing::Delay => next.final_mate(idx).or_else(|| next.model_result()),
+            Timing::Delay => next.model_result().or_else(|| next.final_result(idx)),
         };
         next
     }
@@ -540,7 +545,7 @@ impl Game {
         debug_assert!(self.may_swap());
         let fed = captured_piece(&self.boards[0], m, self.boards[0].turn()).map(|(_, role)| role);
         let mut next = self.play_board(0, m, if self.phase == 1 { 4 } else { 5 });
-        next.result = next.final_mate(0).or_else(|| next.model_result());
+        next.result = next.model_result().or_else(|| next.final_result(0));
         if next.result.is_none() {
             next.fed = fed;
         }
@@ -642,15 +647,14 @@ impl Game {
         no_legal_move(&self.boards[idx]).then(|| self.stuck_score(idx))
     }
 
-    /// What a side to move on board `idx` with no legal move gets if nothing frees it: a loss in
-    /// check, else a draw.
+    /// What a side to move on board `idx` with no legal move gets if nothing frees it: a loss. When
+    /// Ordered, a draw if it is not in check.
     pub(crate) fn stuck_score(&self, idx: usize) -> i32 {
         let board = &self.boards[idx];
-        match (board.is_check(), team_of(idx, board.turn())) {
-            (false, _) => 0,
-            (true, 1) => -MATE,
-            (true, _) => MATE,
+        if matches!(self.timing, Timing::Ordered(_)) && !board.is_check() {
+            return 0;
         }
+        if team_of(idx, board.turn()) == 1 { -MATE } else { MATE }
     }
 
     // -----------------------------------------------------------------------------------------
@@ -673,8 +677,9 @@ impl Game {
     /// Real play under Delay: the side to move on `board` plays `m`, whatever the phase. None if
     /// that is illegal, the game is over or the timing is not Delay. If one team is then on move
     /// on both boards, it is its turn; if not, the mover's team is taken to move next (see
-    /// `with_team_on_turn`). Only an unblockable mate sets `result`: a player with no legal move
-    /// may wait for a piece, and the caller's clock ends that.
+    /// `with_team_on_turn`). Only an unblockable mate sets `result`, against the mover if its
+    /// partner has no legal move. A player with no legal move may wait for a piece: the caller's
+    /// clock ends that, or `model_result` if there is none.
     pub fn play_on(&self, board: usize, m: Move) -> Option<Game> {
         if self.timing != Timing::Delay || self.result.is_some() || !self.boards[board].legal_moves().contains(&m) {
             return None;
@@ -682,7 +687,8 @@ impl Game {
         let (_, team) = self.pending(board);
         let mut next = self.play_board(board, m, 0);
         next.phase = next.phase_for(team);
-        next.result = next.final_mate(board);
+        // If the mover's partner is still to move, it moves next. If not, both boards are the opponents'.
+        next.result = next.final_result(1 - board);
         Some(next)
     }
 
@@ -727,62 +733,47 @@ impl Game {
         self.timing == Timing::Delay && (self.phase == 1 || self.phase == 3)
     }
 
-    /// Delay: the result if the side to move on `idx` is mated and no drop could ever help.
-    fn final_mate(&self, idx: usize) -> Option<i32> {
-        (self.stuck[idx] && unblockable(&self.boards[idx])).then(|| self.stuck_score(idx))
+    /// Delay: the result if a side to move is mated and no drop could ever help. The seat on board
+    /// `next` moves next. If it has no legal move either, its king falls first and its team loses.
+    fn final_result(&self, next: usize) -> Option<i32> {
+        let mated = (0..2).find(|&b| self.stuck[b] && unblockable(&self.boards[b]))?;
+        Some(self.stuck_score(if self.stuck[next] { next } else { mated }))
     }
 
-    /// Delay: the result if the seat to move has no legal move and its partner cannot give it one
-    /// before its turn is over. `push` and `pass` apply this. Positions from `play_on` do not have
-    /// it applied, because there the player's clock may still be running.
+    /// Delay: the result if a seat of the team to move has no legal move and its partner cannot give
+    /// it one before the turn is over. `push` and `pass` apply this. Positions from `play_on` do not
+    /// have it applied, because there the player's clock may still be running.
     pub fn model_result(&self) -> Option<i32> {
-        if self.result.is_some() || self.timing != Timing::Delay {
+        if self.result.is_some() || self.timing != Timing::Delay || self.stuck == [false; 2] {
             return self.result;
         }
-        let (idx, _) = self.seat_to_move();
-        if !self.stuck[idx] || self.may_swap() && self.rescues().next().is_some() {
-            return None;
+        if !self.may_swap() {
+            let (idx, _) = self.seat_to_move();
+            return self.stuck[idx].then(|| self.stuck_score(idx));
         }
-        // At phase 1 and 3 the partner may be stuck as well, and nobody can free it either.
-        let partner = 1 - idx;
-        if self.may_swap() && self.stuck[partner] && self.boards[partner].is_check() {
-            return Some(self.stuck_score(partner));
-        }
-        Some(self.stuck_score(idx))
+        // Both boards are on this team's turn.
+        let board = usize::from(self.stuck[1]);
+        let saved = !self.stuck[1 - board] && self.rescues(board).next().is_some();
+        (!saved).then(|| self.stuck_score(board))
     }
 
-    /// Delay, phase 1 or 3 with board B stuck: board A's moves that give B a legal move or are
-    /// themselves an unblockable mate.
-    fn rescues(&self) -> impl Iterator<Item = Move> + '_ {
-        self.boards[0].legal_moves().into_iter().filter(|m| self.rescues_b(*m))
-    }
-
-    fn rescues_b(&self, m: Move) -> bool {
-        let a = &self.boards[0];
-        if captured_piece(a, m, a.turn()).is_some_and(|(_, role)| drop_squares(&self.boards[1], role).any()) {
-            return true;
-        }
-        let mut after = a.clone();
-        after.play_unchecked(m);
-        after.is_check() && unblockable(&after) && after.legal_moves().is_empty()
+    /// Delay, phase 1 or 3 with `board` stuck: the partner's captures that give it a legal move.
+    pub(crate) fn rescues(&self, board: usize) -> impl Iterator<Item = Move> + '_ {
+        let partner = &self.boards[1 - board];
+        partner.capture_moves().into_iter().filter(move |m| {
+            captured_piece(partner, *m, partner.turn())
+                .is_some_and(|(_, role)| drop_squares(&self.boards[board], role).any())
+        })
     }
 
     /// Delay, phase 1 or 3: the moves board A's seat may play before its partner on board B, for
-    /// `push_swap`. Normally the captures of a role the partner does not hold and could drop. If
-    /// the partner has no legal move, only moves that rescue it or mate for good; and if it is
-    /// not in check, one move that does neither, since waiting for the draw is a choice too.
+    /// `push_swap`: the captures of a role the partner does not hold and could drop. If the partner
+    /// has no legal move, these are the moves that rescue it.
     pub fn swap_moves(&self) -> shakmaty::MoveList {
         if !self.may_swap() || self.result.is_some() {
             return shakmaty::MoveList::new();
         }
         let [a, b] = &self.boards;
-        if self.stuck[1] {
-            let mut moves: shakmaty::MoveList = self.rescues().collect();
-            if !b.is_check() {
-                moves.extend(a.legal_moves().into_iter().find(|m| !self.rescues_b(*m)));
-            }
-            return moves;
-        }
         let pocket = b.pockets().expect("crazyhouse")[b.turn()];
         let mut moves = a.capture_moves();
         moves.retain(|m| {

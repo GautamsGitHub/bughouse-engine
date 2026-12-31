@@ -1,0 +1,26 @@
+# bench detail bench/positions10.txt 7 1, BUGHOUSE_ORDER=sym then delay, 1 thread, 16 MB, default options
+# 2026-12-31, branch delay-mates on 63c488f. Before: sym 4332115 nodes, delay 5088469 nodes
+## sym
+  0 e4d5        -212     371886    0.179 depth 7 sel 15 q 186881
+  1 c1a3        -130     293573    0.151 depth 7 sel 15 q 153294
+  2 e4e5       -2192     812307    0.375 depth 7 sel 15 q 537465
+  3 a6c5        -103     352944    0.137 depth 7 sel 15 q 197525
+  4 d2d4         -11     505022    0.225 depth 7 sel 15 q 284584
+  5 b4b5      -99994      51999    0.031 depth 5 sel 13 q 40338
+  6 b5a6        -827     413167    0.220 depth 7 sel 15 q 224922
+  7 d1f3         -24     350779    0.138 depth 7 sel 15 q 166836
+  8 Q@h4        -767     809428    0.453 depth 7 sel 15 q 426811
+  9 d5f6         360     371010    0.175 depth 7 sel 15 q 193087
+total depth 7 threads 1: 10 positions, 4332115 nodes, 2.086 s
+## delay
+  0 B:e4d5      -198     300214    0.151 depth 7 sel 15 q 134015
+  1 B:a2a3       117     446092    0.253 depth 7 sel 15 q 262701
+  2 A:h6f5     -3108     957645    0.495 depth 7 sel 15 q 576079
+  3 A:a6c5      -103     504132    0.204 depth 7 sel 15 q 282305
+  4 B:d2d4       -11     518830    0.240 depth 7 sel 15 q 296697
+  5 B:b4b5    -99994      50922    0.032 depth 5 sel 13 q 39202
+  6 B:b5a6      -821     534243    0.282 depth 7 sel 15 q 326720
+  7 B:d1f3       -24     364354    0.154 depth 7 sel 15 q 175480
+  8 B:Q@h4      -807    1054185    0.693 depth 7 sel 15 q 577141
+  9 A:d5f6       394     357843    0.160 depth 7 sel 15 q 193873
+total depth 7 threads 1: 10 positions, 5088460 nodes, 2.667 s

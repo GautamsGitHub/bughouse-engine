@@ -461,9 +461,8 @@ impl<H: Host> Engine<'_, H> {
         if Instant::now() < play_by && !self.host.hurry()? {
             let human_board = 1 - board;
             let wait_scores = if g.is_stuck(human_board) {
-                // The human can only wait for a piece, and loses (or draws) if none comes in time.
-                let win = if task.team == 1 { MATE } else { -MATE };
-                vec![if g.boards[human_board].is_check() { win } else { 0 }]
+                // The human can only wait for a piece, and loses if none comes in time.
+                vec![if task.team == 1 { MATE } else { -MATE }]
             } else {
                 let human_turn = g.with_team_on_turn(3 - task.team)?;
                 let end = share_end(Instant::now(), play_by, 45, task.min_search());
@@ -572,7 +571,7 @@ pub fn result_text(st: &Session) -> Option<String> {
         let winner = 3 - g.pending(board).1;
         return Some(match (g.is_stuck(board), g.boards[board].is_check()) {
             (true, true) => format!("{}: checkmate, no blocking piece in time", wins(winner)),
-            (true, false) => "Draw (stalemate)".into(),
+            (true, false) => format!("{}: no legal move, and no piece came in time", wins(winner)),
             _ => format!("{} on time", wins(winner)),
         });
     }
