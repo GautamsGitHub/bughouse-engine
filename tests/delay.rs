@@ -98,13 +98,50 @@ fn quiescence_does_not_call_a_blockable_mate_final() {
 }
 
 #[test]
-fn stalemated_b_may_wait_for_the_draw() {
-    let stalemate = "k7/8/8/8/8/1q6/8/K7[] w - - 0 1";
-    let g = game(KNIGHT, stalemate);
-    assert_eq!((g.result, g.model_result()), (None, None));
-    // Team 2 minimises and can always have the draw.
-    assert!(search(&g, 2, 1, Options::default()).score <= 0);
-    assert_eq!(game(PAWN.replace("3p4", "8").as_str(), stalemate).model_result(), Some(0));
+fn no_legal_move_is_a_loss_unless_a_piece_comes() {
+    let stuck = "k7/8/8/8/8/1q6/8/K7[] w - - 0 1";
+    let quiet = "4k3/8/8/8/8/8/8/4K3[] b - - 0 1";
+    // The stuck seat is on board B, then on board A. Its team is 2, then 1.
+    for (stuck_board, loss) in [(1, MATE), (0, -MATE)] {
+        let with = |other: &str| if stuck_board == 1 { game(other, stuck) } else { game(stuck, other) };
+        let g = with(KNIGHT);
+        assert_eq!((g.result, g.model_result()), (None, None));
+        for depth in 1..=3 {
+            let res = search(&g, depth, 1, Options::default());
+            assert_eq!((res.best, res.best_board), (Some(mv(&g, 1 - stuck_board, "d5e4")), 1 - stuck_board));
+            assert!(!is_mate(res.score));
+        }
+        assert_eq!((with(quiet).result, with(quiet).model_result()), (None, Some(loss)));
+    }
+    // A fixed order still counts it as a draw.
+    assert_eq!(Game::from_fens(stuck, quiet).unwrap().result, Some(0));
+}
+
+/// Qg7 is a mate that no drop can block. In the second one it also captures a knight.
+const LATE_MATE: &str = "6k1/8/7B/8/8/2Q5/8/6K1[] w - - 0 1";
+const LATE_MATE_CAPTURE: &str = "6k1/6n1/7B/8/8/2Q5/8/6K1[] w - - 0 1";
+/// Black is mated, and a drop could block.
+const MATED_BLACK: &str = "R5k1/5ppp/8/8/8/8/8/6K1[] b - - 0 1";
+/// Black is only in check.
+const CHECKED_BLACK: &str = "R5k1/5pp1/8/8/8/8/8/6K1[] b - - 0 1";
+
+#[test]
+fn a_mate_does_not_save_a_partner_who_is_already_mated() {
+    // The mating seat is on board A (team 1), then on board B (team 2).
+    for (board, win) in [(0, MATE), (1, -MATE)] {
+        let with = |mating: &str, partner: &str| if board == 0 { game(mating, partner) } else { game(partner, mating) };
+        let g = with(LATE_MATE, MATED_BLACK);
+        assert_eq!((g.result, g.model_result()), (None, Some(-win)));
+        assert_eq!(search(&g, 2, 1, Options::default()).score, -win);
+        assert_eq!(g.play_on(board, mv(&g, board, "c3g7")).unwrap().result, Some(-win));
+        // The mate also feeds the partner, or the partner can get out of check alone.
+        for g in [with(LATE_MATE_CAPTURE, MATED_BLACK), with(LATE_MATE, CHECKED_BLACK)] {
+            assert_eq!((g.result, g.model_result()), (None, None));
+            assert_eq!(g.play_on(board, mv(&g, board, "c3g7")).unwrap().result, Some(win));
+            let res = search(&g, 2, 1, Options::default());
+            assert!(is_mate(res.score) && res.score.signum() == win.signum(), "{}", res.score);
+        }
+    }
 }
 
 /// Small deterministic generator for random play.
@@ -152,25 +189,24 @@ fn clamp(score: i32) -> i32 {
 /// the last move of a turn, which is a depth-1 search. The rules for players who cannot move are
 /// written out again here rather than taken from the model.
 fn brute(g: &Game, depth: u32) -> i32 {
+    let (_, team) = g.pending(g.seat_to_move().0);
+    let first_half = g.pending(0).1 == g.pending(1).1;
+    let boards: &[usize] = if first_half { &[0, 1] } else { &[g.seat_to_move().0] };
+    // Nobody left who can move or feed a piece. This comes before a mate by the partner.
+    if boards.iter().all(|&b| g.boards[b].legal_moves().is_empty()) {
+        return if team == 1 { -MATE } else { MATE };
+    }
     if let Some(r) = g.result {
         return r;
     }
-    let (_, team) = g.pending(g.seat_to_move().0);
-    let first_half = g.pending(0).1 == g.pending(1).1;
     if depth == 1 {
         assert!(!first_half, "leaves must fall at the end of a turn");
         return clamp(search(g, 1, 1, Options::plain()).score);
     }
-    let boards: &[usize] = if first_half { &[0, 1] } else { &[g.seat_to_move().0] };
     let values = boards.iter().flat_map(|&board| {
         g.boards[board].legal_moves().into_iter().map(move |m| brute(&g.play_on(board, m).unwrap(), depth - 1))
     });
-    let best = if team == 1 { values.max() } else { values.min() };
-    best.unwrap_or_else(|| match (boards.iter().any(|&b| g.boards[b].is_check()), team) {
-        (false, _) => 0,
-        (true, 1) => -MATE,
-        (true, _) => MATE,
-    })
+    if team == 1 { values.max() } else { values.min() }.unwrap()
 }
 
 fn assert_exact(g: &Game, depth: u32) {
@@ -199,8 +235,20 @@ fn search_matches_brute_force_in_both_orders() {
     }
     assert!(swaps > 0);
     // Few pieces, two whole turns, with mates that can be blocked.
-    for (a, b) in [(MATED, KNIGHT), (KNIGHT, MATED), (KNIGHT, "k7/8/8/8/8/1q6/8/K7[] w - - 0 1")] {
+    for (a, b) in [
+        (MATED, KNIGHT),
+        (KNIGHT, MATED),
+        (KNIGHT, "k7/8/8/8/8/1q6/8/K7[] w - - 0 1"),
+        ("k7/8/8/8/8/1q6/8/K7[] w - - 0 1", KNIGHT),
+    ] {
         assert_exact(&game(a, b), 4);
+    }
+    // Mates while the partner is mated or in check.
+    for mating in [LATE_MATE, LATE_MATE_CAPTURE] {
+        for partner in [MATED_BLACK, CHECKED_BLACK] {
+            assert_exact(&game(mating, partner), 2);
+            assert_exact(&game(partner, mating), 2);
+        }
     }
     for g in [game(MATING, KNIGHT), game(MATING, KNIGHT).with_team_on_turn(1).unwrap()] {
         assert_exact(&g, 3);

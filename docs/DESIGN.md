@@ -11,7 +11,7 @@ and a hash.
 - **Captures.** A captured piece goes to the partner's pocket on the other board. A captured promoted
   piece becomes a pawn again.
 - **End of game.** Checkmate on either board wins for the mating team. A seat with no legal move that
-  is not in check draws the game. There is no repetition or fifty-move rule.
+  is not in check draws the game (not under `Delay`, below). There is no repetition or fifty-move rule.
 - **Hash.** A Zobrist hash covers both boards, both pockets and whose turn it is. `push` updates it
   incrementally, and a test compares it with a hash computed from scratch.
 
@@ -40,12 +40,14 @@ option, so a turn is one move on each board.
 - **Order within a turn.** It matters only if the first move captures a role the partner lacks and the
   partner drops it. The search follows `sym`, plus *swaps*: board A captures first, then board B drops
   that piece. Phases 4 and 5 are the positions after a swap.
-- **Checkmate** is final at once only if no drop could block it. Otherwise the mated team still gets its
-  turn to supply a piece.
+- **End of game.** The first team to capture a king wins, and the game ends as soon as that is certain. A
+  player with no legal move, in check or not, loses unless the partner captures a useful piece in the same
+  turn. A mate that no drop could block wins at once, unless the mover's partner has no legal move: that
+  king falls first.
 - **Real play** uses `Game::play_on`, which accepts a move on either board. When each team is on move on
   one board, the UI's controller searches both "move now" and "wait" (`with_team_on_turn`).
-- **Known gap:** a team that mates first and then waits on the other board leaves little time for a
-  rescue. The model does not see this.
+- **Assumption:** players pass and drop a piece almost instantly, so a rescue needs a turn but no time. The
+  search does not consider stalling to run down the clock.
 
 `src/clock.rs` holds the clocks and timing decisions as pure functions.
 

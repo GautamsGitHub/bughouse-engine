@@ -1200,9 +1200,9 @@ fn quiescence_sp(
     quiescence_sp_body(game, alpha, beta, ply, qply, pending, 0, &mut unused, ctx)
 }
 
-/// Delay, first half of a turn with a seat of this team unable to move: it is lost, or drawn if not
-/// in check, unless its partner feeds it a piece or mates for good. So there is no stand-pat and
-/// no pass, and every such move is searched.
+/// Delay, first half of a turn with a seat of this team unable to move: it is lost unless its partner
+/// feeds it a piece. So there is no stand-pat and no pass, and every such capture is searched. There
+/// is at least one, or `Game::model_result` would have ended the game.
 fn quiescence_stuck(
     game: &Game,
     mut alpha: i32,
@@ -1213,17 +1213,10 @@ fn quiescence_stuck(
     ctx: &mut Ctx,
 ) -> Result<i32, Stopped> {
     let maximise = game.team_to_move() == 1;
-    // The stuck seat is on board B: board A's seat moves first. `swap_moves` has only the moves
-    // that matter. Otherwise it is on board A, and B's seat moves first as usual; `push` ends the
-    // game at once if a move does not help.
     let b_stuck = game.is_stuck(1);
-    let (mover, mut moves) = if b_stuck { (0, game.swap_moves()) } else { (1, game.legal_moves()) };
-    let mut best = if b_stuck {
-        if maximise { -INF } else { INF }
-    } else {
-        moves.retain(|m| is_capture(m) || gives_check(&game.boards[1], m));
-        terminal_score(game.stuck_score(0), ply + 1)
-    };
+    let mover = usize::from(!b_stuck);
+    let mut moves: MoveList = game.rescues(1 - mover).collect();
+    let mut best = if maximise { -INF } else { INF };
     order(&mut moves);
     let child_pending = pending & !(1 << mover);
     for m in moves {

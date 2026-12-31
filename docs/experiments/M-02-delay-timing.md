@@ -51,15 +51,23 @@ result vary.
 **Not tested:** playing strength, whether the format favours one team, drop tactics under `delay`, and how
 often swaps or waiting mates decide a game.
 
-## Known gap in the model
+## Assumption in the model
 
-The model lets a mated player wait for the partner even if the mating team has not yet played its other
-move. With real clocks that team can mate first and then sit on the other board. Example: B-Black mates one
-second into the turn. A-White then waits until its own time is nearly up, at 10 seconds. B-White's time
-ends at 11 seconds, so A-Black has about one second to capture a piece and B-White to drop it. The search
-is therefore too hopeful for the side being mated, and does not know that mating first and waiting is
-strong.
+Players can capture, pass and drop a piece almost instantly, and nobody stalls to run down the clock. A team
+could mate first and then wait on the other board until its own time is nearly up, leaving about a second
+for a rescue. Between engines that is enough time, so the search treats it as a normal turn.
+
+## Change on 2026-12-31: how games end
+
+The rules now follow from one principle: the first team to capture a king wins.
+
+- **No legal move and not in check** is a loss if no piece comes in time. It was a draw.
+- **Mating while your partner has no legal move** loses, unless the mating move captures a piece that frees
+  the partner. The opponents move next and capture that king first. It was a win.
+
+Nodes to depth 7 went from 5,088,469 to 5,088,460, and `sym` did not change. Raw data:
+[delay-mates.txt](../../results/delay-mates.txt).
 
 ## When to retry
 
-Tune the pruning for `delay`, or fix the gap above, once there are real games in this format.
+Tune the pruning for `delay` once there are real games in this format.
