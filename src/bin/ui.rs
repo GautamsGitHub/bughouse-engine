@@ -3,7 +3,7 @@
 //! usage: ui [port] [threads] [hash-mb]   (default 8080, 4 threads, 64 MB) then open http://localhost:<port>
 //!
 //! You hold one team (two seats); the engine holds the other. The game itself is in `session`;
-//! BUGHOUSE_ORDER=sym|mix|skew selects the untimed format's order.
+//! BUGHOUSE_ORDER=sym|mix|skew selects the order of the fixed-order format.
 //!
 //! Requests only change the state. One controller thread runs every engine search: it takes the
 //! current position, searches without holding the lock, and plays only if the position is still
@@ -50,7 +50,7 @@ fn main() {
     }
 }
 
-/// The untimed format's order: BUGHOUSE_ORDER if it names a fixed order, else the default.
+/// The fixed-order format's order: BUGHOUSE_ORDER if it names a fixed order, else the default.
 fn fixed_order() -> SeatOrder {
     match Timing::from_env() {
         Timing::Delay => SeatOrder::default(),
@@ -225,16 +225,21 @@ impl Host for Running<'_> {
 mod tests {
     use super::*;
     use bughouse_uci::game::Game;
-    use bughouse_uci::session::result_text;
+    use bughouse_uci::session::{result_text, Format};
 
     /// White is mated by Qh4, but a piece on f2 or g3 would block.
     const WAITING_MATE: &str = "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR[] w KQkq - 1 3";
     const START: &str = bughouse_uci::game::START_FEN;
 
-    /// Runs a 2 s Delay game from a position until it ends (or `plies` are played).
+    /// Runs a game with 2 s per move from a position until it ends (or `plies` are played).
     fn run(human: u8, fen_a: &str, fen_b: &str, plies: usize) -> (Option<String>, Vec<(usize, String)>) {
+        run_format(Format::Timed(Duration::from_secs(2)), human, fen_a, fen_b, plies)
+    }
+
+    fn run_format(format: Format, human: u8, fen_a: &str, fen_b: &str, plies: usize) -> (Option<String>, Vec<(usize, String)>) {
         let server = Arc::new(Server::new(1, 1));
-        server.lock().new_game(human, Some(Duration::from_secs(2)));
+        server.lock().new_game(human, format);
+        server.lock().think = Some(Duration::from_millis(200));
         server.lock().snaps[0].game = Game::from_fens_timed(fen_a, fen_b, Timing::Delay).unwrap();
         let controller = Arc::clone(&server);
         std::thread::spawn(move || controller.run_engine());
@@ -262,6 +267,19 @@ mod tests {
         // The engine holds A-Black and the mated B-White; dxe4 wins the pawn that can block.
         let fen_a = "rnbqkbnr/ppp1pppp/8/3p4/4P3/P7/1PPP1PPP/RNBQKBNR[] b KQkq - 0 2";
         let (_, moves) = run(1, fen_a, WAITING_MATE, 2);
+        assert_eq!(moves[0], (0, "d5e4".into()));
+        assert!(moves[1].0 == 1 && moves[1].1.starts_with("P@"), "{moves:?}");
+    }
+
+    #[test]
+    fn alternating_engine_plays_its_whole_turn() {
+        // The engine's turn as team 2: a move on each board, and then it waits.
+        let fen_a = "rnbqkbnr/pppppppp/8/8/8/P7/1PPPPPPP/RNBQKBNR[] b KQkq - 0 1";
+        let (result, moves) = run_format(Format::Alternating, 1, fen_a, START, 2);
+        assert_eq!((result, moves[0].0 + moves[1].0), (None, 1));
+        // The mated B-White needs the pawn from board A first.
+        let fen_a = "rnbqkbnr/ppp1pppp/8/3p4/4P3/P7/1PPP1PPP/RNBQKBNR[] b KQkq - 0 2";
+        let (_, moves) = run_format(Format::Alternating, 1, fen_a, WAITING_MATE, 2);
         assert_eq!(moves[0], (0, "d5e4".into()));
         assert!(moves[1].0 == 1 && moves[1].1.starts_with("P@"), "{moves:?}");
     }

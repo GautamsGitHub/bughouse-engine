@@ -22,9 +22,10 @@ This leaves out the real-time side of bughouse, which the second mode below part
 - **Partner talk:** not needed, because one search decides for both seats.
 
 **Delay mode** models a simple clock: a fixed time per move (say 10 seconds) that resets every turn, with
-nothing banked. Teams then alternate turns, and a turn is one move on each board in either order. A
-checkmated player may wait for a blocking piece until their time runs out. Choose it in the browser UI, or
-with the UCI option `Timing`. See [M-02](docs/experiments/M-02-delay-timing.md).
+nothing banked. Teams then alternate turns, and a turn is one move on each board in either order. The first
+team to capture a king wins, so a player with no legal move loses unless the partner captures a useful piece
+in time. Choose it in the browser UI, with or without clocks, or with the UCI option `Timing`. See
+[M-02](docs/experiments/M-02-delay-timing.md).
 
 Treat it as an analysis engine for these simplified games, not as a bot for live bughouse servers.
 
@@ -48,8 +49,12 @@ own CPU (`target-cpu=native` in `.cargo/config.toml`), so binaries may not run o
 cargo run --release --bin ui
 ```
 
-Open http://localhost:8080. You play one whole team, in one of two formats:
-- **No clock:** fixed turn order. The engine thinks until you press "Move now", or for a time you choose.
+Open http://localhost:8080. You play one whole team, in one of three formats:
+- **No clock, fixed order:** the four players move in turn. The engine thinks until you press "Move now", or
+  for a time you choose.
+- **No clock, teams take turns:** A-White starts. Then each team moves once on each board, starting on
+  whichever board it likes. A player with no legal move has lost as soon as the partner cannot help in the
+  same turn.
 - **Timed** (delay mode): choose the seconds per move (default 10) and press "Start the clocks". You may move on either
   board whenever it is your turn there. If your time runs out, you lose.
 

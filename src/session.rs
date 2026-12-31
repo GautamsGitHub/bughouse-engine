@@ -2,10 +2,12 @@
 //! and the JSON that `ui/index.html` draws. Shared by the local server (`src/bin/ui.rs`) and the
 //! browser build (`src/web.rs`).
 //!
-//! There are two formats:
+//! There are three formats:
 //! - Fixed order: moves follow the engine's ply order without clocks. The engine thinks for a set
 //!   time per move, or until you press "Move now".
-//! - Delay: every player has N seconds per move, on both boards at once (see `clock`). You may move
+//! - Alternating: the same without a fixed order. Teams take turns, starting with A-White, and a
+//!   turn is one move on each board, the team choosing which comes first.
+//! - Timed: every player has N seconds per move, on both boards at once (see `clock`). You may move
 //!   on either board whenever your seat there is on move, and the engine does the same.
 //!
 //! `Session` holds the state and never searches. `Task::decide` searches and never touches the
@@ -26,6 +28,14 @@ use crate::eval::evaluate;
 use crate::game::{team_of, Game, SeatOrder, Timing, MATE};
 use crate::search::{search_with, Control, Options, TranspositionTable};
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Format {
+    Fixed,
+    Alternating,
+    /// Time per move.
+    Timed(Duration),
+}
+
 /// One position in the game. `ply` is the move that led here (None for the start).
 pub struct Snapshot {
     pub game: Game,
@@ -37,7 +47,7 @@ pub struct Ply {
     pub color: Color,
     pub uci: String,
     pub san: String,
-    /// Time left on the mover's clock (Delay only).
+    /// Time left on the mover's clock (Timed only).
     pub left: Option<Duration>,
 }
 
@@ -67,10 +77,10 @@ pub enum Status {
 pub struct Session {
     /// Team the human plays (1 = A-White + B-Black, 2 = B-White + A-Black).
     pub team: u8,
-    /// The untimed format's order.
+    /// The fixed order's seats.
     pub order: SeatOrder,
     pub snaps: Vec<Snapshot>,
-    /// Set in the Delay format only.
+    /// Set in the Timed format only.
     pub clock: Option<Clock>,
     /// Untimed: how long the engine thinks per move. None: until "Move now".
     pub think: Option<Duration>,
@@ -106,8 +116,19 @@ impl Session {
         !self.over()
             && match &self.clock {
                 Some(clock) => clock.running() && g.pending(board).1 == team && !g.is_stuck(board),
-                None => g.seat_to_move().0 == board && g.team_to_move() == team && !g.legal_moves().is_empty(),
+                None => self.on_turn(board) && g.pending(board).1 == team && !g.is_stuck(board),
             }
+    }
+
+    /// Whether the side to move on `board` is on move in the game: both boards when Timed, those
+    /// where the team on turn has yet to move when Alternating, one in a fixed order.
+    fn on_turn(&self, board: usize) -> bool {
+        let g = self.game();
+        match (g.timing, &self.clock) {
+            (Timing::Delay, Some(_)) => true,
+            (Timing::Delay, None) => g.pending(board).1 == g.team_to_move(),
+            (Timing::Ordered(_), _) => g.seat_to_move().0 == board,
+        }
     }
 
     pub fn engine_may_move(&self) -> bool {
@@ -128,9 +149,14 @@ impl Session {
     pub fn add_move(&mut self, board: usize, m: Move) {
         let g = self.game();
         let color = g.boards[board].turn();
-        let next = g.play_real(board, m).expect("the move was legal");
+        let timing = g.timing;
+        let mut next = g.play_real(board, m).expect("the move was legal");
+        if self.clock.is_none() {
+            // Nobody can wait: a player whom the partner cannot help this turn has lost.
+            next.result = next.model_result();
+        }
         let mut san = SanPlus::from_move(g.boards[board].clone(), m).to_string();
-        if self.clock.is_some() && next.result.is_none() {
+        if timing == Timing::Delay && next.result.is_none() {
             // The player may still be given a piece to block with.
             san = san.replace('#', "+");
         }
@@ -191,7 +217,12 @@ impl Session {
             "/state" => {}
             "/new" => {
                 let team = if param("team").as_deref() == Some("2") { 2 } else { 1 };
-                self.new_game(team, seconds("delay").map(|d| d.max(Duration::from_secs(1))));
+                let format = match (seconds("delay"), param("format").as_deref()) {
+                    (Some(d), _) => Format::Timed(d.max(Duration::from_secs(1))),
+                    (None, Some("alternating")) => Format::Alternating,
+                    _ => Format::Fixed,
+                };
+                self.new_game(team, format);
             }
             "/move" => {
                 if let Some(m) = param("uci") {
@@ -209,11 +240,11 @@ impl Session {
         true
     }
 
-    pub fn new_game(&mut self, team: u8, per_move: Option<Duration>) {
+    pub fn new_game(&mut self, team: u8, format: Format) {
         self.team = team;
-        let timing = if per_move.is_some() { Timing::Delay } else { Timing::Ordered(self.order) };
+        let timing = if format == Format::Fixed { Timing::Ordered(self.order) } else { Timing::Delay };
         self.snaps = vec![Snapshot { game: Game::start_timed(timing), ply: None }];
-        self.clock = per_move.map(Clock::new);
+        self.clock = if let Format::Timed(per_move) = format { Some(Clock::new(per_move)) } else { None };
         self.flagged = None;
         self.new_table = true;
         self.message.clear();
@@ -232,6 +263,14 @@ impl Session {
         if run { clock.start(Instant::now()) } else { clock.pause(Instant::now()) }
         self.message.clear();
         self.bump();
+    }
+
+    pub fn format(&self) -> Format {
+        match (self.game().timing, &self.clock) {
+            (Timing::Ordered(_), _) => Format::Fixed,
+            (Timing::Delay, None) => Format::Alternating,
+            (Timing::Delay, Some(clock)) => Format::Timed(clock.per_move),
+        }
     }
 
     /// `board` may be left out in the fixed order, where only one board is on move.
@@ -262,7 +301,7 @@ impl Session {
         }
     }
 
-    /// Takes back to the last position before your most recent move. Not in the Delay format.
+    /// Takes back to the last position before your most recent move. Not in the Timed format.
     fn undo(&mut self) {
         if self.clock.is_some() {
             return;
@@ -362,7 +401,7 @@ impl Task {
 
     /// When the engine must have moved on `board`.
     fn play_by(&self, board: usize) -> Instant {
-        let clock = self.clock.as_ref().expect("a Delay game");
+        let clock = self.clock.as_ref().expect("a Timed game");
         clock.deadline(board).expect("the clocks are running") - margin(clock.per_move)
     }
 }
@@ -371,7 +410,7 @@ impl<H: Host> Engine<'_, H> {
     /// Searches until the engine knows what to do. None if the position changed meanwhile.
     pub fn decide(&self, task: &Task) -> Option<Decision> {
         if task.clock.is_none() {
-            return self.fixed_order_move(task);
+            return self.untimed_move(task);
         }
         let mine: Vec<usize> = (0..2).filter(|&b| task.game.pending(b).1 == task.team).collect();
         match mine[..] {
@@ -381,11 +420,15 @@ impl<H: Host> Engine<'_, H> {
         }
     }
 
-    fn fixed_order_move(&self, task: &Task) -> Option<Decision> {
+    fn untimed_move(&self, task: &Task) -> Option<Decision> {
         let end = task.think.map(|d| Instant::now() + d);
         let found = self.think(task, &task.game, &[], end, Status::Thinking)?;
-        let board = task.game.seat_to_move().0;
-        let best = found.best.or_else(|| Some((board, *task.game.legal_moves().first()?)))?;
+        let g = &task.game;
+        // Without a finished search: any move, or one that helps a stuck partner on board B.
+        let best = found
+            .best
+            .or_else(|| g.legal_moves().first().map(|m| (g.seat_to_move().0, *m)))
+            .or_else(|| g.swap_moves().first().map(|m| (0, *m)))?;
         Some(if end.is_some() { Decision::Play(vec![best], None) } else { Decision::PlayOnRequest(vec![best]) })
     }
 
@@ -576,11 +619,20 @@ pub fn result_text(st: &Session) -> Option<String> {
         });
     }
     match g.result {
-        None if st.clock.is_none() && g.legal_moves().is_empty() => {
+        None if g.timing != Timing::Delay && g.legal_moves().is_empty() => {
             Some("No legal moves for the side to move.".into())
         }
         None => None,
         Some(0) => Some("Draw (stalemate)".into()),
+        Some(r) if g.timing == Timing::Delay => {
+            // Name the board that lost: both players may be mated.
+            let (winner, loser) = if r > 0 { (1, 2) } else { (2, 1) };
+            let board = (0..2).find(|&b| g.pending(b).1 == loser && g.is_stuck(b));
+            Some(board.map_or(wins(winner).into(), |b| {
+                let why = if g.boards[b].is_check() { "checkmate" } else { "no legal move" };
+                format!("{}: {why} on board {}", wins(winner), ["A", "B"][b])
+            }))
+        }
         Some(r) => Some(wins(if r > 0 { 1 } else { 2 }).into()),
     }
 }
@@ -597,8 +649,7 @@ pub fn state_json(st: &Session) -> String {
         } else {
             Vec::new()
         };
-        // Whether someone is on move here: both boards under Delay, one in a fixed order.
-        let on_move = !st.over() && (st.clock.is_some() || g.seat_to_move().0 == i);
+        let on_move = !st.over() && st.on_turn(i);
         boards.push(format!(
             "{{\"fen\":\"{}\",\"check\":{},\"last\":{},\"color\":\"{}\",\"onMove\":{},\"stuck\":{},\"left\":{},\"legal\":[{}]}}",
             esc(&fen),
@@ -606,7 +657,7 @@ pub fn state_json(st: &Session) -> String {
             last.map_or("null".into(), |u| format!("\"{u}\"")),
             color_name(g.boards[i].turn()),
             on_move,
-            st.clock.is_some() && on_move && g.is_stuck(i),
+            g.timing == Timing::Delay && on_move && g.is_stuck(i),
             st.clock.as_ref().map_or("null".into(), |c| c.left(i, now).as_millis().to_string()),
             legal.join(",")
         ));
@@ -670,8 +721,14 @@ pub fn state_json(st: &Session) -> String {
         )
     });
 
+    let format = match st.format() {
+        Format::Fixed => "fixed",
+        Format::Alternating => "alternating",
+        Format::Timed(_) => "timed",
+    };
+
     format!(
-        "{{\"team\":{},\"think\":{},\"seats\":[{}],\"delay\":{delay},\"boards\":[{}],\"log\":[{}],\"result\":{},\"message\":\"{}\",\
+        "{{\"team\":{},\"format\":\"{format}\",\"think\":{},\"seats\":[{}],\"delay\":{delay},\"boards\":[{}],\"log\":[{}],\"result\":{},\"message\":\"{}\",\
 \"engine\":{{\"status\":\"{status}\",\"canMove\":{},\"elapsedMs\":{},\"history\":[{}],\"stability\":{{\"streak\":{},\"swing\":{},\"value\":{},\"label\":\"{}\"}}}}}}",
         st.team,
         st.think.map_or("null".into(), |d| d.as_millis().to_string()),

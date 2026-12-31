@@ -18,6 +18,8 @@ drops it. A player who is checkmated may also wait for a blocking piece until th
 - **Mates.** A mate that a drop could block ends the game only if the partner cannot supply the piece
   within the turn. Mates next to the king, by a knight or pawn, or by double check end it at once.
 - **Quiescence.** When a player has no move, it searches every partner capture that could help.
+- **Without clocks.** Since 2026-12-31 the browser UI also has the turn structure without clocks: teams
+  alternate, and choose which board to move on first.
 - **Interfaces.** `Game::play_on` plays real moves on either board. The UCI option `SeatOrder` became
   `Timing`, and under `delay` moves name their board (`A:e2e4`).
 

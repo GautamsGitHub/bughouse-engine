@@ -37,7 +37,7 @@ Speedups with identical results have been the safe wins.
 stops at depth 3 unless a depth is given.
 
 **Available, off by default:** M-02, [Delay timing](experiments/M-02-delay-timing.md) (`Timing::Delay`): a fixed
-time per move with either board playable. Same average depth as `sym` in 10 s. Strength not tested. Next:
+time per move with either board playable, or no clock and teams taking turns. Same average depth as `sym` in 10 s. Strength not tested. Next:
 real games, then M-03, a time bank (not tried).
 
 **Considered and rejected without a test:**
