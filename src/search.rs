@@ -1141,8 +1141,8 @@ fn quiescence(
 /// static score raises alpha, at a team 2 node it lowers beta.
 fn quiescence_sp(
     game: &Game,
-    mut alpha: i32,
-    mut beta: i32,
+    alpha: i32,
+    beta: i32,
     ply: i32,
     qply: u32,
     pending: u8,
